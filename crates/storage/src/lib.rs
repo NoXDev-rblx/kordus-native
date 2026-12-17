@@ -54,12 +54,22 @@ pub struct Preferences {
     pub is_4by3: bool,
     pub rules_accepted: bool,
     pub last_room: Option<RoomId>,
+    /// Sound effects on/off (web: `sfx`).
+    pub sfx: bool,
+    /// Sounds for received messages, announcements and pings (web: `sfxinc`).
+    pub sfxinc: bool,
+    /// Volume 0–100 (web: `sfxvol`).
+    pub sfxvol: u8,
+    /// Show imgur links as inline images (native only).
+    pub embeds: bool,
+    /// Do not disturb: no sounds, notifications or taskbar flashing (native only).
+    pub dnd: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         // Same defaults as the web client's `userSettings`.
-        Self { is_4by3: true, rules_accepted: false, last_room: None }
+        Self { is_4by3: true, rules_accepted: false, last_room: None, sfx: true, sfxinc: true, sfxvol: 50, embeds: true, dnd: false }
     }
 }
 

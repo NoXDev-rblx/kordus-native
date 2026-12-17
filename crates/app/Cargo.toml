@@ -26,8 +26,14 @@ rand.workspace = true
 ttf-parser = "0.25"
 percent-encoding = "2"
 open = "5"
+opus-pure = "0.2"
+rodio = { version = "0.21", default-features = false, features = ["playback"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+notify-rust = "4"
 
 [features]
 # Developer-only: renders the chat screen from synthetic data for layout checks.

@@ -34,7 +34,8 @@ pub fn session() -> Session {
     for i in 0..40 {
         push(30, MessageType::User, Some(b.clone()), &format!("synthetic message number {i} with **bold**, *italic* and __underline__"), None);
     }
-    push(30, MessageType::User, Some(a.clone()), "admins have a red mark", None);
+    push(30, MessageType::User, Some(a.clone()), "admins have a red mark 😀👍🏽 🇵🇱 ❤️ family: 👨‍👩‍👧 and **bold 🔥**", None);
+    push(30, MessageType::User, Some(b.clone()), "check this https://i.imgur.com/AbCdE12.png lol", None);
     push(30, MessageType::User, Some(c.clone()), "%mention% moderators have a green one", Some(MessageExtra { users: Some(vec![user(325, "native_tester", Role::User, "#8139fa")]), mentions: Some(vec![325]), ..Default::default() }));
     push(30, MessageType::Activity, Some(b.clone()), "%user% adds a floor to the tower, it is now 44 floors high.", Some(MessageExtra { users: Some(vec![b.clone()]), tower: Some("place".into()), ..Default::default() }));
     push(30, MessageType::Error, None, "%user% gambles with their account - blank.", Some(MessageExtra { users: Some(vec![b.clone()]), gamble: Some("blank".into()), ..Default::default() }));
@@ -67,5 +68,18 @@ pub fn session() -> Session {
         online_since: Instant::now(),
         dirty: false,
         requested_profiles: HashSet::new(),
+        picker: std::env::var_os("KORDUS_PREVIEW_PICKER").map(|_| crate::app::Picker::default()),
     }
+}
+
+/// A fake loaded imgur preview for the synthetic message.
+pub fn embeds() -> Vec<(String, crate::imgur::State)> {
+    let (w, h) = (480u32, 300u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 160, 255]);
+        }
+    }
+    vec![("https://i.imgur.com/AbCdE12.png".into(), crate::imgur::State::Ready { handle: iced::widget::image::Handle::from_rgba(w, h, px), width: w, height: h })]
 }

@@ -5,7 +5,12 @@
 mod app;
 mod assets;
 mod chat;
+mod emoji;
 mod format;
+mod imgur;
+mod notify;
+mod sound;
+mod tray;
 #[cfg(feature = "preview")]
 mod preview;
 mod theme;
@@ -32,10 +37,12 @@ fn main() -> iced::Result {
         .theme(|_: &app::App| iced::Theme::Dark)
         .style(|_, _| iced::theme::Style { background_color: theme::PAGE, text_color: theme::FG })
         .default_font(theme::MONO)
+        .font(emoji::FONT_BYTES)
         .window(window::Settings {
             size: Size::new(1280.0, 860.0),
             min_size: Some(Size::new(900.0, 560.0)),
             exit_on_close_request: false,
+            icon: tray::window_icon(),
             ..Default::default()
         })
         .antialiasing(true)

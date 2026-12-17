@@ -40,7 +40,13 @@ Scope = what the Kordus web client does (inspected 2026-12-17). Status:
 | Privacy policy link | ✅ | Opens in the system browser |
 | Reconnect after network loss | ✅ | Backoff 1–30 s; resumes with `init(since)` |
 | Offline start from cache | ✅ | Clearly labelled as saved data until the server answers |
-| Sound effects (+ volume, incoming-sound toggle) | ⏸ | Web client uses `.opus` files; needs an Opus decoder. Planned next. |
+| Sound effects (+ volume, incoming-sound toggle) | ✅ | Same `/static/audio/*.opus` files (downloaded + cached), same pitch/variance table and `SFX_INC` rules; decoded with `opus-pure`, played with `rodio` |
+| Status: Online / Do not disturb | ✅ native | DND is local: mutes incoming sounds, pings, notifications and taskbar flashing. The server only knows Online/Away, so others still see you online |
+| Desktop notification on ping | ✅ native | Windows toast when you are mentioned and the window is not focused (off in DND) |
+| Tray icon, close to tray | ✅ native | Windows: closing hides the window, connection stays up; tray menu Open / Online / Do not disturb / Quit |
+| Imgur images inline | ✅ native | i.imgur.com/ID.ext and imgur.com/ID links (max 3 per message, downscaled, click opens the link). Albums/galleries need imgur's API and stay links. Toggle in Settings |
+| Clickable web links | ✅ native | `http(s)://` links open in the system browser |
+| Twemoji emoji + picker | ✅ native | Bundled Twemoji 16 (converted to COLRv0 by `tools/twemoji_colr0.py`, CC-BY 4.0) used for emoji in messages and bios; picker with 9 groups and name search. The text box itself uses the system emoji font |
 | Typing indicators | ⏸ | Mentioned in the privacy policy but not present in the current client or protocol |
 | Moderator tools beyond delete (ban UI) | ⏸ | Not visible to a regular account; could not be inspected |
 | Marquee / custom style / admin HTML in messages | ⏸ | Rendered as plain text on purpose (no HTML engine) |

@@ -3,7 +3,7 @@
 ## How the website does it [VERIFIED]
 1. `/login` links to Steam OpenID 2.0 (`checkid_setup`, `identifier_select`) with
    `openid.realm=https://kordusclient.com` and `openid.return_to=https://kordusclient.com/callback`.
-2. Steam shows a confirmation page. Its form `#openidForm` POSTs back to the same URL with
+2. Steam shows a confirmation page. Its form `#openidForm` POSTs **multipart/form-data** to `https://steamcommunity.com/openid/login` (no query string) with
    `action=steam_openid_login`, `openid.mode=checkid_setup`, `openidparams=<base64 json>`,
    `nonce=<per-page>`.
 3. Steam redirects to `/callback?openid.*` (signed assertion with the SteamID).

@@ -19,6 +19,9 @@ use tracing::{error, info, warn};
 
 use crate::assets::{self, AssetBytes, Paths};
 use crate::chat::{ChatModel, PAGE_SIZE};
+use crate::imgur;
+use crate::sound::{self, Sfx};
+use crate::tray::{self, TrayAction};
 
 /// Away after 15 minutes without input (web client: `getActivity`).
 const AWAY_AFTER: Duration = Duration::from_secs(15 * 60);
@@ -39,6 +42,13 @@ pub struct App {
     pub shift: bool,
     pub avatars: HashMap<String, Option<image::Handle>>,
     pub toast: Option<String>,
+    pub sound: sound::Player,
+    /// imgur previews by direct image URL.
+    pub embeds: HashMap<String, imgur::State>,
+    /// A tray icon exists, so closing the window hides it instead of quitting.
+    pub tray: bool,
+    pub hidden: bool,
+    img_http: reqwest::Client,
     next_gen: u64,
 }
 
@@ -101,6 +111,14 @@ pub struct Session {
     pub online_since: Instant,
     pub dirty: bool,
     pub requested_profiles: HashSet<UserId>,
+    pub picker: Option<Picker>,
+}
+
+/// Emoji picker state: selected group, or a search.
+#[derive(Debug, Clone, Default)]
+pub struct Picker {
+    pub group: usize,
+    pub query: String,
 }
 
 pub enum Dialog {
@@ -190,6 +208,19 @@ pub enum Msg {
     CloseRequested(window::Id),
     Saved_,
     DismissToast,
+    // round 2: status, sounds, tray, embeds, emoji
+    Tray(TrayAction),
+    SetDnd(bool),
+    ToggleSfx(bool),
+    ToggleSfxInc(bool),
+    SfxVolume(u8),
+    SfxVolumeDone,
+    ToggleEmbeds(bool),
+    Embed(String, imgur::State),
+    ToggleEmojiPicker,
+    EmojiGroup(usize),
+    EmojiQuery(String),
+    InsertEmoji(&'static str),
     Noop,
 }
 
@@ -211,6 +242,8 @@ impl App {
         let active = store.active_account().ok().flatten();
         let app_prefs = store.preferences(0).unwrap_or_default();
         let http = kordus_api::http::client();
+        let (player, load_sounds) = sound::Player::start(http.clone(), paths.cache.join("audio"));
+        let tray = tray::install(app_prefs.dnd);
         let mut app = App {
             store: Arc::new(Mutex::new(store)),
             vault: Arc::new(KeyringStore),
@@ -225,6 +258,16 @@ impl App {
             shift: false,
             avatars: HashMap::new(),
             toast: None,
+            sound: player,
+            embeds: HashMap::new(),
+            tray,
+            hidden: false,
+            img_http: reqwest::Client::builder()
+                .user_agent(kordus_api::USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
             next_gen: 1,
         };
         let load_assets = Task::perform(assets::load_static(http, paths), |a| Msg::AssetsLoaded(Arc::new(a)));
@@ -242,6 +285,7 @@ impl App {
         #[cfg(feature = "preview")]
         if std::env::var_os("KORDUS_PREVIEW").is_some() {
             app.screen = Screen::Chat(Box::new(crate::preview::session()));
+            app.embeds.extend(crate::preview::embeds());
             if std::env::var_os("KORDUS_PREVIEW_DIALOG").is_some() {
                 if let Screen::Chat(s) = &mut app.screen {
                     s.dialog = Some(Dialog::Popup(1));
@@ -249,7 +293,7 @@ impl App {
             }
         }
         let avatar_tasks = app.fetch_account_avatars();
-        (app, Task::batch([load_assets, next, avatar_tasks]))
+        (app, Task::batch([load_assets, next, avatar_tasks, Task::perform(load_sounds, |_| Msg::Noop)]))
     }
 
     fn gen(&mut self) -> u64 {
@@ -352,6 +396,7 @@ impl App {
             online_since: Instant::now(),
             dirty: false,
             requested_profiles: HashSet::new(),
+            picker: None,
         }));
         let client = self.http.clone();
         Task::perform(
@@ -449,7 +494,59 @@ impl App {
         if let Some(Dialog::Profile { .. }) = &s.dialog {
             hashes.extend(s.model.profiles.get(&s.account).and_then(|p| p.user.pfphash.clone()));
         }
-        Task::batch(hashes.into_iter().map(|h| self.fetch_avatar(h)))
+        let mut images: Vec<String> = Vec::new();
+        if self.app_prefs.embeds {
+            for cm in s.model.visible().0 {
+                for e in imgur::find(&cm.msg.text) {
+                    if !self.embeds.contains_key(&e.image) && !images.contains(&e.image) {
+                        images.push(e.image);
+                    }
+                }
+            }
+        }
+        let mut tasks: Vec<Task<Msg>> = hashes.into_iter().map(|h| self.fetch_avatar(h)).collect();
+        for url in images {
+            self.embeds.insert(url.clone(), imgur::State::Loading);
+            let client = self.img_http.clone();
+            tasks.push(Task::perform(imgur::fetch(client, url.clone()), move |st| Msg::Embed(url.clone(), st)));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Plays a sound effect, honouring the sound settings and Do not disturb
+    /// (web `playSound`: incoming sounds can be muted separately).
+    fn play(&self, sfx: Sfx) {
+        let p = &self.app_prefs;
+        if !p.sfx || (sfx.incoming() && (!p.sfxinc || p.dnd)) {
+            return;
+        }
+        self.sound.play(sfx, p.sfxvol);
+    }
+
+    fn set_dnd(&mut self, dnd: bool) {
+        self.app_prefs.dnd = dnd;
+        tray::set_dnd(dnd);
+        tray::set_tooltip(if dnd { "Kordus (Do not disturb)" } else { "Kordus" });
+        let p = self.app_prefs.clone();
+        self.with_store(|st| st.set_preferences(0, &p));
+    }
+
+    fn save_app_prefs(&mut self) {
+        let p = self.app_prefs.clone();
+        self.with_store(|st| st.set_preferences(0, &p));
+    }
+
+    fn show_window(&mut self) -> Task<Msg> {
+        self.hidden = false;
+        window::latest().and_then(|id| {
+            Task::batch([window::set_mode(id, window::Mode::Windowed), window::minimize(id, false), window::gain_focus(id)])
+        })
+    }
+
+    fn quit(&mut self) -> Task<Msg> {
+        let save = self.save_snapshot_task();
+        self.stop_session();
+        save.chain(iced::exit())
     }
 
     fn send(&self, cmd: Command) {
@@ -491,7 +588,7 @@ impl App {
             sock.send(Command::RoomChange(room));
         }
         self.with_store(|st| st.set_preferences(account, &prefs));
-        Task::batch([self.fetch_visible(), iced::widget::operation::snap_to_end(crate::view::MESSAGES_ID)])
+        Task::batch([self.fetch_visible(), scroll_to_bottom()])
     }
 
     // ---- update ------------------------------------------------------
@@ -782,7 +879,14 @@ impl App {
             Msg::Reconnect => self.connect_socket(),
 
             // ---- chat
-            Msg::SwitchRoom(room) => self.switch_room(room),
+            Msg::SwitchRoom(room) => {
+                if let Screen::Chat(s) = &self.screen {
+                    if s.model.current != Some(room) {
+                        self.play(Sfx::Switch);
+                    }
+                }
+                self.switch_room(room)
+            }
             Msg::Hover(i) => {
                 if let Screen::Chat(s) = &mut self.screen {
                     s.hovered = i;
@@ -798,7 +902,7 @@ impl App {
             Msg::Scrolled(vp) => {
                 if let Screen::Chat(s) = &mut self.screen {
                     let (_, _, more) = s.model.visible();
-                    if more && vp.absolute_offset().y < 200.0 && vp.content_bounds().height > vp.bounds().height {
+                    if more && vp.absolute_offset_reversed().y < 200.0 && vp.content_bounds().height > vp.bounds().height {
                         s.model.visible_limit += PAGE_SIZE;
                     }
                 }
@@ -1138,9 +1242,102 @@ impl App {
             }
             Msg::SaveTick => self.save_snapshot_task(),
             Msg::CloseRequested(id) => {
+                if self.tray {
+                    // Keep running in the notification area.
+                    self.hidden = true;
+                    self.focused = false;
+                    if let Screen::Chat(s) = &mut self.screen {
+                        s.model.mark_blur();
+                    }
+                    return self.save_snapshot_task().chain(window::set_mode(id, window::Mode::Hidden));
+                }
                 let save = self.save_snapshot_task();
                 self.stop_session();
                 save.chain(window::close(id))
+            }
+            Msg::Tray(a) => match a {
+                TrayAction::Show => self.show_window(),
+                TrayAction::Online => {
+                    self.set_dnd(false);
+                    Task::none()
+                }
+                TrayAction::Dnd => {
+                    self.set_dnd(true);
+                    Task::none()
+                }
+                TrayAction::Quit => self.quit(),
+            },
+            Msg::SetDnd(v) => {
+                self.set_dnd(v);
+                Task::none()
+            }
+            Msg::ToggleSfx(v) => {
+                self.app_prefs.sfx = v;
+                self.save_app_prefs();
+                self.play(Sfx::Click);
+                Task::none()
+            }
+            Msg::ToggleSfxInc(v) => {
+                self.app_prefs.sfxinc = v;
+                self.save_app_prefs();
+                self.play(Sfx::Click);
+                Task::none()
+            }
+            Msg::SfxVolume(v) => {
+                self.app_prefs.sfxvol = v;
+                Task::none()
+            }
+            Msg::SfxVolumeDone => {
+                // Web client: plays the ping sound at the new volume, even if incoming sounds are off.
+                self.save_app_prefs();
+                if self.app_prefs.sfx {
+                    self.sound.play(Sfx::Ping, self.app_prefs.sfxvol);
+                }
+                Task::none()
+            }
+            Msg::ToggleEmbeds(v) => {
+                self.app_prefs.embeds = v;
+                self.save_app_prefs();
+                self.fetch_visible()
+            }
+            Msg::Embed(url, st) => {
+                self.embeds.insert(url, st);
+                Task::none()
+            }
+            Msg::ToggleEmojiPicker => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.picker = match s.picker.take() {
+                        Some(_) => None,
+                        None => Some(Picker::default()),
+                    };
+                }
+                Task::none()
+            }
+            Msg::EmojiGroup(g) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    if let Some(p) = &mut s.picker {
+                        p.group = g;
+                        p.query.clear();
+                    }
+                }
+                Task::none()
+            }
+            Msg::EmojiQuery(q) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    if let Some(p) = &mut s.picker {
+                        p.query = q;
+                    }
+                }
+                Task::none()
+            }
+            Msg::InsertEmoji(e) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(e.to_owned()))));
+                    if !self.shift {
+                        s.picker = None;
+                    }
+                }
+                iced::widget::operation::focus(crate::view::COMPOSER_ID)
             }
         }
     }
@@ -1182,6 +1379,12 @@ impl App {
         let Some(room) = s.model.current else { return Task::none() };
         let first = text.split('\n').next().unwrap_or("").split(' ').next().unwrap_or("");
         let command = COMMANDS.iter().find(|(name, _, _)| format!("/{name}") == first);
+        let sfx = if command.is_some() { Sfx::Command } else { Sfx::Send };
+        let p = &self.app_prefs;
+        if p.sfx {
+            self.sound.play(sfx, p.sfxvol);
+        }
+        let Screen::Chat(s) = &mut self.screen else { return Task::none() };
         match command {
             Some(("help", _, _)) => {
                 let mut list = String::from("Here's a list of the available commands:");
@@ -1220,7 +1423,7 @@ impl App {
             }
         }
         s.composer = text_editor::Content::new();
-        iced::widget::operation::snap_to_end(crate::view::MESSAGES_ID)
+        scroll_to_bottom()
     }
 
     fn on_socket(&mut self, gen: u64, ev: SockEvent) -> Task<Msg> {
@@ -1280,17 +1483,35 @@ impl App {
                 if !s.prefs.rules_accepted && s.model.rules_room().is_some() && s.dialog.is_none() {
                     s.dialog = Some(Dialog::Rules);
                 }
-                Task::batch([self.save_snapshot_task(), iced::widget::operation::snap_to_end(crate::view::MESSAGES_ID)])
+                Task::batch([self.save_snapshot_task(), scroll_to_bottom()])
             }
             SockEvent::Message(m) => {
-                let at_bottom_hint = s.model.current == Some(m.room) || m.is_global();
+                let history = s.model.history_received;
+                let me = s.model.me.id;
+                let sfx = incoming_sound(&m, me);
+                let plain: String = crate::format::format(&m.text, m.extra.as_ref().and_then(|e| e.users.as_deref()), me).into_iter().map(|p| p.text).collect();
+                let notice = (m.user.as_ref().map(|u| u.display_name().to_owned()).unwrap_or_else(|| "Kordus".into()), plain);
+                let room_name = s.model.rooms.get(&m.room).map(|r| r.room.name.clone());
                 let r = s.model.ingest(m, focused);
                 s.dirty = true;
+                let dnd = self.app_prefs.dnd;
                 let mut tasks = Vec::new();
-                if r.mentioned_me && !focused {
-                    tasks.push(window::latest().and_then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational))));
+                if r.mentioned_me {
+                    self.play(Sfx::Ping);
+                    if !focused && !dnd {
+                        let title = match room_name {
+                            Some(room) => format!("{} pinged you in {room}", notice.0),
+                            None => format!("{} pinged you", notice.0),
+                        };
+                        crate::notify::mention(title, notice.1);
+                        tasks.push(window::latest().and_then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational))));
+                    }
+                } else if history && r.shown_in_current {
+                    if let Some(sfx) = sfx {
+                        self.play(sfx);
+                    }
                 }
-                let _ = at_bottom_hint;
+                tasks.push(self.fetch_visible());
                 Task::batch(tasks)
             }
             SockEvent::Deleted(ids) => {
@@ -1351,7 +1572,7 @@ impl App {
     // ---- subscriptions ----------------------------------------------
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        let mut subs = vec![event::listen_with(env_event)];
+        let mut subs = vec![event::listen_with(env_event), tray::subscription().map(Msg::Tray)];
         if let Screen::Chat(_) = &self.screen {
             subs.push(time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
             subs.push(time::every(Duration::from_secs(60)).map(|_| Msg::PresenceTick));
@@ -1362,6 +1583,39 @@ impl App {
         }
         Subscription::batch(subs)
     }
+}
+
+/// Web client's choice of sound for a message from someone else in the open room.
+fn incoming_sound(m: &Message, me: UserId) -> Option<Sfx> {
+    let extra = m.extra.as_ref();
+    if extra.and_then(|e| e.tower.as_deref()) == Some("fall") {
+        return Some(Sfx::TowerFall);
+    }
+    if m.kind == MessageType::Announcement {
+        return Some(Sfx::Announce);
+    }
+    if m.user.as_ref().and_then(|u| u.id) == Some(me) {
+        return None;
+    }
+    match m.kind {
+        MessageType::Activity => Some(Sfx::Command),
+        MessageType::Error => {
+            let e = extra?;
+            let gamble = e.gamble.as_deref()?;
+            let first = e.users.as_ref().and_then(|u| u.first()).and_then(|u| u.id);
+            if first == Some(me) {
+                return None;
+            }
+            Some(if gamble == "blank" { Sfx::GambleSuccess } else { Sfx::GambleFail })
+        }
+        _ => Some(Sfx::Receive),
+    }
+}
+
+/// The message list is anchored to the bottom (new messages stick), so its
+/// offsets are measured from the bottom: offset 0 = newest message.
+fn scroll_to_bottom() -> Task<Msg> {
+    iced::widget::operation::snap_to(crate::view::MESSAGES_ID, iced::widget::scrollable::RelativeOffset::START)
 }
 
 fn poll_task(l: &LoginState, gen: u64, interval: Duration) -> Task<Msg> {

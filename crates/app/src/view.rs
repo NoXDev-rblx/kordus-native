@@ -14,13 +14,82 @@ use std::result::Result;
 
 use crate::app::*;
 use crate::chat::ChatMessage;
+use crate::emoji;
 use crate::format::{self, Piece};
+use crate::imgur;
 use crate::theme::{self as t, *};
 
 pub const MESSAGES_ID: &str = "messages";
 pub const COMPOSER_ID: &str = "composer";
 
 type El<'a> = Element<'a, Msg>;
+
+/// Clickable parts of a message: a user (opens the profile) or a web link.
+#[derive(Debug, Clone)]
+pub enum Link {
+    User(UserId),
+    Url(String),
+}
+
+fn on_link(l: Link) -> Msg {
+    match l {
+        Link::User(id) => Msg::ShowProfile(id),
+        Link::Url(u) => Msg::OpenUrl(u),
+    }
+}
+
+/// Splits text into plain runs and `http(s)://` links (`true`).
+pub fn split_urls(text: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut rest_start = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let tail = &text[i..];
+        if tail.starts_with("https://") || tail.starts_with("http://") {
+            let len = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            let url = tail[..len].trim_end_matches(['.', ',', ')', '!', '?', ':', ';', '"', '\'']);
+            if url.len() > "https://".len() {
+                if i > rest_start {
+                    out.push((&text[rest_start..i], false));
+                }
+                out.push((url, true));
+                i += url.len();
+                rest_start = i;
+                continue;
+            }
+        }
+        i += tail.chars().next().map_or(1, char::len_utf8);
+    }
+    if rest_start < text.len() {
+        out.push((&text[rest_start..], false));
+    }
+    out
+}
+
+/// Turns one formatted run into spans: emoji are drawn with Twemoji and
+/// web links become clickable.
+fn push_text<'a>(spans: &mut Vec<Span<'a, Link>>, text: &str, linkable: bool, style: &dyn Fn(Span<'a, Link>) -> Span<'a, Link>) {
+    let parts: Vec<(&str, bool)> = if linkable { split_urls(text) } else { vec![(text, false)] };
+    for (part, is_url) in parts {
+        for (run, is_emoji) in emoji::split(part) {
+            let mut sp = style(span(run.to_owned()));
+            if is_emoji {
+                sp = sp.font(emoji::FONT);
+            }
+            if is_url {
+                sp = sp.link(Link::Url(part.to_owned())).underline(true);
+            }
+            spans.push(sp);
+        }
+    }
+}
+
+/// Plain text with Twemoji emoji (bios, previews).
+fn emoji_text<'a>(text: &str, size: f32, color: Color) -> El<'a> {
+    let mut spans: Vec<Span<'a, Link>> = Vec::new();
+    push_text(&mut spans, text, true, &|sp| sp.color(color));
+    rich_text(spans).size(size).on_link_click(on_link).into()
+}
 
 fn label<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(s).size(TEXT_SIZE)
@@ -280,6 +349,26 @@ fn rooms_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
     .into()
 }
 
+/// Online / Do not disturb switch. DND is local to this app: the server only
+/// knows Online and Away, so other people still see you as online.
+fn status_toggle<'a>(app: &App) -> El<'a> {
+    let dnd = app.app_prefs.dnd;
+    let (dot, name, tip) = if dnd {
+        (ERROR, "Do not disturb", "No sounds or notifications for incoming messages. Click to go Online.")
+    } else {
+        (ONLINE, "Online", "Click for Do not disturb (mutes incoming sounds and notifications; others still see you online).")
+    };
+    let content = row![label("Status:"), container(space()).width(8).height(8).style(move |_| container::Style { background: Some(dot.into()), border: iced::border::rounded(4), ..Default::default() }), label(name), label(" |")]
+        .spacing(4)
+        .align_y(Vertical::Center);
+    iced::widget::tooltip(
+        button(content).padding([0, 8]).style(text_button(FG)).on_press(Msg::SetDnd(!dnd)),
+        container(label(tip)).padding(4).max_width(320).style(commands_popup_style),
+        iced::widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
 fn footer_button<'a>(s: &'a str, msg: Msg) -> El<'a> {
     button(label(s).width(Length::Fill).align_x(Horizontal::Center).align_y(Vertical::Center).height(Length::Fill))
         .width(Length::Fill)
@@ -370,6 +459,9 @@ fn messages_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
     if let Some(p) = commands_popup(s) {
         layers = layers.push(container(p).width(Length::Fill).height(Length::Fill).align_y(Vertical::Bottom));
     }
+    if let Some(p) = &s.picker {
+        layers = layers.push(container(emoji_picker(p)).width(Length::Fill).height(Length::Fill).align_x(Horizontal::Right).align_y(Vertical::Bottom).padding(4));
+    }
     let article = container(column![header, hline(hbord_line), layers]).style(article).width(Length::Fill).height(Length::Fill);
     container(container(article).padding(8)).width(Length::Fill).height(Length::Fill).style(panel).into()
 }
@@ -434,7 +526,7 @@ fn message_row<'a>(_app: &'a App, s: &'a Session, cm: &'a ChatMessage, abs: usiz
         MessageType::Announcement => (ANNOUNCE, false, true, TEXT_SIZE * 1.6),
         _ => (FG, false, false, TEXT_SIZE),
     };
-    let mut spans: Vec<Span<'a, UserId>> = Vec::new();
+    let mut spans: Vec<Span<'a, Link>> = Vec::new();
     if m.kind == MessageType::User {
         if let Some(u) = &m.user {
             match u.role() {
@@ -444,7 +536,7 @@ fn message_row<'a>(_app: &'a App, s: &'a Session, cm: &'a ChatMessage, abs: usiz
             }
             let mut name = span(format!("{}: ", u.display_name())).color(fade(t::parse_color(u.color.as_deref()))).font(MONO);
             if let Some(id) = u.id {
-                name = name.link(id);
+                name = name.link(Link::User(id));
             }
             spans.push(name);
         }
@@ -456,20 +548,28 @@ fn message_row<'a>(_app: &'a App, s: &'a Session, cm: &'a ChatMessage, abs: usiz
     };
     let users = m.extra.as_ref().and_then(|e| e.users.as_deref());
     for p in format::format(&text, users, me) {
-        let mut sp = span(p.text.clone()).font(piece_font(&Piece { italic: p.italic || italic, ..p.clone() }, bold)).underline(p.underline);
-        if p.mention_me {
-            sp = sp.color(fade(PAGE)).background(WHITE);
-        } else if p.mention {
-            sp = sp.color(fade(Color { a: 0.8, ..base_color }));
-        } else {
-            sp = sp.color(fade(base_color));
-        }
-        if let Some(id) = p.user {
-            sp = sp.link(id);
-        }
-        spans.push(sp);
+        let font = piece_font(&Piece { italic: p.italic || italic, ..p.clone() }, bold);
+        let style = |mut sp: Span<'a, Link>| -> Span<'a, Link> {
+            sp = sp.font(font).underline(p.underline);
+            if p.mention_me {
+                sp = sp.color(fade(PAGE)).background(WHITE);
+            } else if p.mention {
+                sp = sp.color(fade(Color { a: 0.8, ..base_color }));
+            } else {
+                sp = sp.color(fade(base_color));
+            }
+            if let Some(id) = p.user {
+                sp = sp.link(Link::User(id));
+            }
+            sp
+        };
+        push_text(&mut spans, &p.text, p.user.is_none(), &style);
     }
-    let body = rich_text(spans).size(size).on_link_click(Msg::ShowProfile).width(Length::Fill);
+    let rich = rich_text(spans).size(size).on_link_click(on_link).width(Length::Fill);
+    let body: El = match embeds(_app, m) {
+        Some(e) => column![rich, e].spacing(4).width(Length::Fill).into(),
+        None => rich.into(),
+    };
     let hovered = s.hovered == Some(abs);
     let content: El = if hovered {
         let mut meta = row![].spacing(0).align_y(Vertical::Top);
@@ -492,6 +592,77 @@ fn message_row<'a>(_app: &'a App, s: &'a Session, cm: &'a ChatMessage, abs: usiz
         body.into()
     };
     mouse_area(content).on_enter(Msg::Hover(Some(abs))).on_exit(Msg::Hover(None)).into()
+}
+
+/// imgur previews under a message.
+fn embeds<'a>(app: &'a App, m: &Message) -> Option<El<'a>> {
+    if !app.app_prefs.embeds {
+        return None;
+    }
+    let mut r = row![].spacing(6);
+    let mut any = false;
+    for e in imgur::find(&m.text) {
+        match app.embeds.get(&e.image) {
+            Some(imgur::State::Ready { handle, width, height }) => {
+                let (w, h) = imgur::display_size(*width, *height, 360.0, 280.0);
+                let img = image(handle.clone()).width(w).height(h);
+                r = r.push(mouse_area(container(img).padding(1).style(avatar_frame)).on_press(Msg::OpenUrl(e.link.clone())).interaction(iced::mouse::Interaction::Pointer));
+                any = true;
+            }
+            Some(imgur::State::Loading) | None => {
+                r = r.push(label("loading image…").size(TEXT_SIZE * 0.8).color(MUTED));
+                any = true;
+            }
+            Some(imgur::State::Failed) => {}
+        }
+    }
+    any.then(|| r.into())
+}
+
+const PICKER_COLS: usize = 9;
+
+fn emoji_picker<'a>(p: &'a Picker) -> El<'a> {
+    let groups = emoji::groups();
+    let mut tabs = row![].spacing(2);
+    for (i, g) in groups.iter().enumerate() {
+        let selected = p.query.trim().is_empty() && i == p.group;
+        let icon = g.emojis.first().map(|e| e.0).unwrap_or("?");
+        tabs = tabs.push(
+            iced::widget::tooltip(
+                button(text(icon).font(emoji::FONT).size(18).align_x(Horizontal::Center)).width(34).padding([3, 0]).style(list_button(selected)).on_press(Msg::EmojiGroup(i)),
+                container(label(g.name)).padding(4).style(commands_popup_style),
+                iced::widget::tooltip::Position::Top,
+            ),
+        );
+    }
+    let list: Vec<(&'static str, &'static str)> =
+        if p.query.trim().is_empty() { groups.get(p.group).map(|g| g.emojis.clone()).unwrap_or_default() } else { emoji::search(&p.query) };
+    let title = if p.query.trim().is_empty() { groups.get(p.group).map(|g| g.name).unwrap_or("") } else { "Search results" };
+    let mut grid = column![].spacing(2);
+    for chunk in list.chunks(PICKER_COLS) {
+        let mut r = row![].spacing(2);
+        for (e, _name) in chunk {
+            r = r.push(button(text(*e).font(emoji::FONT).size(22).align_x(Horizontal::Center)).width(36).padding([2, 0]).style(flat_button).on_press(Msg::InsertEmoji(e)));
+        }
+        grid = grid.push(r);
+    }
+    if list.is_empty() {
+        grid = grid.push(label("No emoji found").color(MUTED));
+    }
+    let search = text_input("Search emoji…", &p.query).on_input(Msg::EmojiQuery).size(TEXT_SIZE).padding(4);
+    let body = column![
+        tabs,
+        search,
+        label(title).size(TEXT_SIZE * 0.85).color(MUTED),
+        scrollable(grid)
+            .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().spacing(4)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(scrollbar),
+        label("Shift-click to add several. Twemoji © Twitter, CC-BY 4.0").size(10).color(MUTED),
+    ]
+    .spacing(4);
+    opaque(container(body).padding(6).width(PICKER_COLS as f32 * 38.0 + 40.0).height(340).style(commands_popup_style))
 }
 
 fn commands_popup(s: &Session) -> Option<El<'_>> {
@@ -547,6 +718,7 @@ fn composer_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
         row![
             row![label("Connected as: "), button(label(m.me.name.as_str()).color(my_color)).padding(0).style(text_button(my_color)).on_press(Msg::ShowProfile(m.me.id))]
                 .width(Length::Fill),
+            status_toggle(app),
             label(online),
         ]
         .align_y(Vertical::Center),
@@ -590,7 +762,14 @@ fn composer_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
                 .on_press(Msg::FormatSelection(marker))
                 .into()
         };
-        let buttons = column![send, row![fmt("B", "**"), fmt("I", "*"), fmt("U", "__")]].width(100).height(Length::Fill);
+        let emoji_button: El = button(text("🙂").font(emoji::FONT).size(16).width(Length::Fill).align_x(Horizontal::Center).align_y(Vertical::Center).height(Length::Fill))
+            .width(Length::Fill)
+            .height(33)
+            .padding(0)
+            .style(outset_button)
+            .on_press(Msg::ToggleEmojiPicker)
+            .into();
+        let buttons = column![send, row![fmt("B", "**"), fmt("I", "*"), fmt("U", "__"), emoji_button]].width(124).height(Length::Fill);
         column![
             row![editor, container(space()).width(1).height(Length::Fill).style(rule_line), buttons].height(Length::Fill),
             hline(rule_line),
@@ -724,14 +903,15 @@ fn message_preview<'a>(_app: &'a App, s: &'a Session, m: &'a Message) -> El<'a> 
 }
 
 fn message_preview_text(m: &Message, me: UserId) -> El<'_> {
-    let mut spans: Vec<Span<'_, UserId>> = Vec::new();
+    let mut spans: Vec<Span<'_, Link>> = Vec::new();
     if let Some(u) = &m.user {
         if u.name.is_some() && m.kind == MessageType::User {
             spans.push(span(format!("{}: ", u.display_name())).color(t::parse_color(u.color.as_deref())));
         }
     }
     for p in format::format(&m.text, m.extra.as_ref().and_then(|e| e.users.as_deref()), me) {
-        spans.push(span(p.text.clone()).font(piece_font(&p, false)).underline(p.underline).color(FG));
+        let font = piece_font(&p, false);
+        push_text(&mut spans, &p.text, false, &|sp| sp.font(font).underline(p.underline).color(FG));
     }
     rich_text(spans).size(TEXT_SIZE).into()
 }
@@ -752,6 +932,16 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session) -> El<'a> {
 
     let body = column![
         checkbox(app.app_prefs.is_4by3).label("Use 4:3 aspect-ratio").on_toggle(Msg::Toggle4by3).size(14).text_size(TEXT_SIZE),
+        checkbox(app.app_prefs.sfx).label("Sound effects").on_toggle(Msg::ToggleSfx).size(14).text_size(TEXT_SIZE),
+        row![
+            label("Volume"),
+            iced::widget::slider(0..=100u8, app.app_prefs.sfxvol, Msg::SfxVolume).on_release(Msg::SfxVolumeDone).width(Length::Fill),
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center),
+        checkbox(app.app_prefs.sfxinc).label("Incoming message sounds").on_toggle(Msg::ToggleSfxInc).size(14).text_size(TEXT_SIZE),
+        checkbox(app.app_prefs.dnd).label("Do not disturb (no incoming sounds or notifications)").on_toggle(Msg::SetDnd).size(14).text_size(TEXT_SIZE),
+        checkbox(app.app_prefs.embeds).label("Show imgur images in chat").on_toggle(Msg::ToggleEmbeds).size(14).text_size(TEXT_SIZE),
         dbutton("Download my data", false, Some(Msg::Takeout)),
         dbutton("Delete my account", false, Some(Msg::AskDeleteAccount)),
         link_button("Privacy Policy", Msg::OpenUrl(format!("{BASE_URL}/privacypolicy.html"))),
@@ -803,7 +993,7 @@ fn profile_popup<'a>(app: &'a App, s: &'a Session, id: UserId) -> El<'a> {
     col = col.push(row![avatar(app, p.user.pfphash.as_deref(), 64.0), column![name, label(joined_text(p)).size(TEXT_SIZE * 0.8).color(MUTED)].spacing(2)].spacing(6));
     col = col.push(hline(|_| container::Style { background: Some(Color { a: 0.1, ..FG }.into()), ..Default::default() }));
     if let Some(bio) = p.user.bio.as_deref().filter(|b| !b.is_empty()) {
-        col = col.push(heading(app, "BIO", TEXT_SIZE + 2.0)).push(container(scrollable(label(bio).color(BIO)).height(Length::Shrink)).max_height(110));
+        col = col.push(heading(app, "BIO", TEXT_SIZE + 2.0)).push(container(scrollable(emoji_text(bio, TEXT_SIZE, BIO)).height(Length::Shrink)).max_height(110));
     }
     col = col.push(heading(app, "OWNED GAMES", TEXT_SIZE + 2.0)).push(games_row(app, p.user.owned.as_deref().unwrap_or(&[])));
     container(col).padding(8).width(300).style(modal).into()

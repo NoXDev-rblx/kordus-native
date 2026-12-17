@@ -29,3 +29,10 @@ Cross-compiling for Windows from Linux: see docs/TECHNICAL_ARCHITECTURE.md.
 - [Design system](docs/DESIGN_SYSTEM.md)
 - [Features](docs/FEATURES.md)
 - [Architecture](docs/TECHNICAL_ARCHITECTURE.md)
+
+## Third-party assets
+
+- Twemoji graphics © Twitter, Inc and other contributors, licensed CC-BY 4.0
+  (`crates/app/assets/Twemoji.ttf`, converted from Twemoji 16.0.1 by `tools/twemoji_colr0.py`).
+- Emoji names from unicode-emoji-json (MIT) (`crates/app/assets/emoji.tsv`).
+- Kordus's own sounds, fonts and artwork are downloaded from kordusclient.com at runtime and cached; none are bundled.
