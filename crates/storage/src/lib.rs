@@ -64,12 +64,39 @@ pub struct Preferences {
     pub embeds: bool,
     /// Do not disturb: no sounds, notifications or taskbar flashing (native only).
     pub dnd: bool,
+    /// Draw our own title bar instead of the system one (native only).
+    pub custom_titlebar: bool,
+    /// Pop-up notification when someone pings you (native only).
+    pub notify_pings: bool,
+    /// Pop-up notification for every message in the open room while the window is in the background.
+    pub notify_all: bool,
+    /// Words that count as a ping: sound, highlight and notification.
+    pub highlights: Vec<String>,
+    /// Users whose messages are hidden on this device (`/ignore`).
+    pub ignored: Vec<UserId>,
+    /// Always show message timestamps (not only on hover).
+    pub timestamps: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         // Same defaults as the web client's `userSettings`.
-        Self { is_4by3: true, rules_accepted: false, last_room: None, sfx: true, sfxinc: true, sfxvol: 50, embeds: true, dnd: false }
+        Self {
+            is_4by3: true,
+            rules_accepted: false,
+            last_room: None,
+            sfx: true,
+            sfxinc: true,
+            sfxvol: 50,
+            embeds: true,
+            dnd: false,
+            custom_titlebar: true,
+            notify_pings: true,
+            notify_all: false,
+            highlights: Vec::new(),
+            ignored: Vec::new(),
+            timestamps: false,
+        }
     }
 }
 

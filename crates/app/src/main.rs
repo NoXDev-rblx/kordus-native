@@ -8,15 +8,14 @@ mod chat;
 mod emoji;
 mod format;
 mod imgur;
-mod notify;
 mod sound;
 mod tray;
+mod windows;
 #[cfg(feature = "preview")]
 mod preview;
 mod theme;
 mod view;
 
-use iced::{window, Size};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 fn main() -> iced::Result {
@@ -31,20 +30,13 @@ fn main() -> iced::Result {
         .init();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting Kordus Native");
 
-    iced::application(app::App::boot, app::App::update, view::view)
+    iced::daemon(app::App::boot, app::App::update, view::view)
         .title(app::App::title)
         .subscription(app::App::subscription)
-        .theme(|_: &app::App| iced::Theme::Dark)
+        .theme(|_: &app::App, _| iced::Theme::Dark)
         .style(|_, _| iced::theme::Style { background_color: theme::PAGE, text_color: theme::FG })
         .default_font(theme::MONO)
         .font(emoji::FONT_BYTES)
-        .window(window::Settings {
-            size: Size::new(1280.0, 860.0),
-            min_size: Some(Size::new(900.0, 560.0)),
-            exit_on_close_request: false,
-            icon: tray::window_icon(),
-            ..Default::default()
-        })
         .antialiasing(true)
         .run()
 }

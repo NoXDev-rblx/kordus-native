@@ -115,7 +115,159 @@ fn avatar<'a>(app: &App, hash: Option<&str>, size: f32) -> El<'a> {
     container(inner).padding(1).style(avatar_frame).into()
 }
 
-pub fn view(app: &App) -> El<'_> {
+pub fn view(app: &App, id: iced::window::Id) -> El<'_> {
+    if app.splash.is_some_and(|(w, _)| w == id) {
+        return splash_view(app);
+    }
+    if let Some(p) = app.popups.iter().find(|p| p.id == id) {
+        return popup_view(app, p);
+    }
+    let content = main_view(app);
+    if !app.app_prefs.custom_titlebar {
+        return content;
+    }
+    let framed: El = column![title_bar_view(app), content].into();
+    if app.maximized {
+        return framed;
+    }
+    stack![framed, resize_edges()].into()
+}
+
+// ---- windows: boot screen, pop-ups, title bar ---------------------------
+
+fn app_icon<'a>(app: &App, size: f32) -> El<'a> {
+    match &app.assets.app_icon {
+        Some(h) => image(h.clone()).width(size).height(size).into(),
+        None => space().width(size).height(size).into(),
+    }
+}
+
+fn splash_view(app: &App) -> El<'_> {
+    let dots = ".".repeat(1 + (chrono::Utc::now().timestamp_millis() / 400 % 3) as usize);
+    let status = app.boot_status.trim_end_matches('…').to_owned();
+    let body = column![
+        app_icon(app, 120.0),
+        heading(app, "KORDUS", 34.0).color(rgb(0xB7, 0xB7, 0xB7)),
+        heading(app, "CLIENT", 14.0).color(rgb(0x77, 0x77, 0x77)),
+        space().height(18),
+        label(format!("{status}{}", if status == "Ready" { String::new() } else { dots })).color(MUTED),
+    ]
+    .spacing(4)
+    .align_x(Horizontal::Center);
+    let bar = mouse_area(container(center(body)).width(Length::Fill).height(Length::Fill).style(splash_frame)).on_press(Msg::WindowDrag);
+    container(bar).width(Length::Fill).height(Length::Fill).into()
+}
+
+fn splash_frame(_: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(PAGE.into()),
+        border: iced::Border { color: HBORD, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    }
+}
+
+fn popup_view<'a>(app: &'a App, p: &'a Popup) -> El<'a> {
+    let close = button(label("×").size(16)).padding([0, 6]).style(flat_button).on_press(Msg::PopupClose(p.id));
+    let text_col = column![
+        row![label(p.title.as_str()).font(MONO_BOLD).wrapping(Wrapping::None).width(Length::Fill), close].align_y(Vertical::Center),
+        container(emoji_text(&p.body, TEXT_SIZE, BIO)).height(Length::Fill).clip(true),
+    ]
+    .spacing(2);
+    let body = row![app_icon(app, 40.0), text_col].spacing(10).padding(10).height(Length::Fill);
+    mouse_area(container(body).width(Length::Fill).height(Length::Fill).style(popup_frame)).on_press(Msg::PopupClicked(p.id)).interaction(iced::mouse::Interaction::Pointer).into()
+}
+
+fn popup_frame(_: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(rgb(0x14, 0x14, 0x14).into()),
+        border: iced::Border { color: ERROR, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    }
+}
+
+const TITLE_BAR: f32 = 30.0;
+
+fn title_bar_view(app: &App) -> El<'_> {
+    let mut title = row![app_icon(app, 18.0), heading(app, "KORDUS", 15.0).color(rgb(0xB7, 0xB7, 0xB7))].spacing(8).align_y(Vertical::Center);
+    if let Screen::Chat(s) = &app.screen {
+        if let Some(r) = s.model.current_room() {
+            title = title.push(label(format!("· {}", r.room.name)).color(MUTED));
+        }
+        let unread = s.model.total_unread();
+        if unread > 0 {
+            title = title.push(label(format!("({unread}{})", if s.model.any_mentions() { "!" } else { "" })).color(if s.model.any_mentions() { ERROR } else { MUTED }));
+        }
+        if app.app_prefs.dnd {
+            title = title.push(label("· Do not disturb").color(ERROR));
+        }
+    }
+    let drag = mouse_area(container(title).padding([0, 10]).width(Length::Fill).height(Length::Fill).align_y(Vertical::Center))
+        .on_press(Msg::WindowDrag)
+        .on_double_click(Msg::WindowToggleMaximize);
+    let ctl = |glyph: &'static str, msg: Msg, danger: bool| -> El<'static> {
+        button(text(glyph).size(14).width(Length::Fill).height(Length::Fill).align_x(Horizontal::Center).align_y(Vertical::Center))
+            .width(46)
+            .height(Length::Fill)
+            .padding(0)
+            .style(move |th, st| title_button(th, st, danger))
+            .on_press(msg)
+            .into()
+    };
+    let bar = row![
+        drag,
+        ctl("—", Msg::WindowMinimize, false),
+        ctl(if app.maximized { "❐" } else { "□" }, Msg::WindowToggleMaximize, false),
+        ctl("✕", Msg::CloseMain, true),
+    ]
+    .height(TITLE_BAR);
+    container(bar).width(Length::Fill).style(window_title).into()
+}
+
+fn window_title(_: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(rgb(0x0B, 0x0B, 0x0B).into()),
+        border: iced::Border { color: HBORD, width: 0.0, radius: 0.0.into() },
+        ..Default::default()
+    }
+}
+
+fn title_button(_: &iced::Theme, st: button::Status, danger: bool) -> button::Style {
+    let bg = match st {
+        button::Status::Hovered | button::Status::Pressed if danger => Some(rgb(0xC4, 0x2B, 0x1C).into()),
+        button::Status::Hovered | button::Status::Pressed => Some(rgb(0x2A, 0x2A, 0x2A).into()),
+        _ => None,
+    };
+    button::Style { background: bg, text_color: FG, ..Default::default() }
+}
+
+/// Invisible 5 px borders that resize the borderless window.
+fn resize_edges<'a>() -> El<'a> {
+    use iced::mouse::Interaction as I;
+    use iced::window::Direction as D;
+    const E: f32 = 5.0;
+    let grip = |w: Length, h: Length, dir: D, cursor: I| -> El<'a> { mouse_area(space().width(w).height(h)).on_press(Msg::WindowResize(dir)).interaction(cursor).into() };
+    column![
+        row![
+            grip(Length::Fixed(E), Length::Fixed(E), D::NorthWest, I::ResizingDiagonallyDown),
+            grip(Length::Fill, Length::Fixed(E), D::North, I::ResizingVertically),
+            grip(Length::Fixed(E), Length::Fixed(E), D::NorthEast, I::ResizingDiagonallyUp),
+        ],
+        row![
+            grip(Length::Fixed(E), Length::Fill, D::West, I::ResizingHorizontally),
+            space().width(Length::Fill).height(Length::Fill),
+            grip(Length::Fixed(E), Length::Fill, D::East, I::ResizingHorizontally),
+        ]
+        .height(Length::Fill),
+        row![
+            grip(Length::Fixed(E), Length::Fixed(E), D::SouthWest, I::ResizingDiagonallyUp),
+            grip(Length::Fill, Length::Fixed(E), D::South, I::ResizingVertically),
+            grip(Length::Fixed(E), Length::Fixed(E), D::SouthEast, I::ResizingDiagonallyDown),
+        ],
+    ]
+    .into()
+}
+
+fn main_view(app: &App) -> El<'_> {
     let body: El = match &app.screen {
         Screen::Loading => center(label("Loading…").color(MUTED)).style(page).into(),
         Screen::Accounts => accounts_screen(app),
@@ -517,6 +669,11 @@ fn piece_font(p: &Piece, base_bold: bool) -> Font {
 fn message_row<'a>(_app: &'a App, s: &'a Session, cm: &'a ChatMessage, abs: usize) -> El<'a> {
     let m = &cm.msg;
     let me = s.model.me.id;
+    let sender = m.user.as_ref().and_then(|u| u.id);
+    if sender.is_some_and(|id| s.prefs.ignored.contains(&id)) {
+        return space().height(0).into();
+    }
+    let highlighted = sender.is_some() && sender != Some(me) && matches_highlight(&m.text, &_app.app_prefs.highlights);
     let alpha = if cm.pending.is_some() { 0.3 } else { 1.0 };
     let fade = |c: Color| Color { a: c.a * alpha, ..c };
     let (base_color, italic, bold, size) = match m.kind {
@@ -527,6 +684,11 @@ fn message_row<'a>(_app: &'a App, s: &'a Session, cm: &'a ChatMessage, abs: usiz
         _ => (FG, false, false, TEXT_SIZE),
     };
     let mut spans: Vec<Span<'a, Link>> = Vec::new();
+    if _app.app_prefs.timestamps {
+        if let Some(c) = m.created {
+            spans.push(span(local_time(c).format("[%H:%M] ").to_string()).color(MUTED).font(MONO));
+        }
+    }
     if m.kind == MessageType::User {
         if let Some(u) = &m.user {
             match u.role() {
@@ -588,10 +750,20 @@ fn message_row<'a>(_app: &'a App, s: &'a Session, cm: &'a ChatMessage, abs: usiz
             }
         }
         container(row![body, meta].spacing(6)).style(hovered_message).into()
+    } else if highlighted {
+        container(body).style(highlight_row).into()
     } else {
         body.into()
     };
     mouse_area(content).on_enter(Msg::Hover(Some(abs))).on_exit(Msg::Hover(None)).into()
+}
+
+fn highlight_row(_: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Color { a: 0.18, ..ERROR }.into()),
+        border: iced::Border { color: Color { a: 0.6, ..ERROR }, width: 0.0, radius: 0.0.into() },
+        ..Default::default()
+    }
 }
 
 /// imgur previews under a message.
@@ -673,6 +845,7 @@ fn commands_popup(s: &Session) -> Option<El<'_>> {
     }
     let matching: Vec<_> = COMMANDS
         .iter()
+        .chain(LOCAL_COMMANDS.iter())
         .filter(|(name, _, _)| {
             let full = format!("/{name}");
             input.starts_with(&full) || full.starts_with(input)
@@ -729,7 +902,10 @@ fn composer_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
 
     let writable = m.can_write_current();
     let body: El = if writable {
-        let has_popup = s.composer.text().starts_with('/');
+        let current = s.composer.text();
+        let has_popup = current.starts_with('/') || current.trim_end_matches('\n').rsplit(char::is_whitespace).next().is_some_and(|w| w.starts_with('@') && w.len() > 1);
+        let history_up = !s.sent.is_empty() && (current.trim().is_empty() || s.history_pos.is_some());
+        let history_down = s.history_pos.is_some();
         let editor = text_editor(&s.composer)
             .id(Id::new(COMPOSER_ID))
             .on_action(Msg::Compose)
@@ -743,6 +919,8 @@ fn composer_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
                 match kp.key.as_ref() {
                     keyboard::Key::Named(Named::Enter) if !kp.modifiers.shift() => Some(text_editor::Binding::Custom(Msg::Send)),
                     keyboard::Key::Named(Named::Tab) if has_popup => Some(text_editor::Binding::Custom(Msg::TabComplete)),
+                    keyboard::Key::Named(Named::ArrowUp) if history_up => Some(text_editor::Binding::Custom(Msg::HistoryPrev)),
+                    keyboard::Key::Named(Named::ArrowDown) if history_down => Some(text_editor::Binding::Custom(Msg::HistoryNext)),
                     _ => text_editor::Binding::from_key_press(kp),
                 }
             });
@@ -942,6 +1120,14 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session) -> El<'a> {
         checkbox(app.app_prefs.sfxinc).label("Incoming message sounds").on_toggle(Msg::ToggleSfxInc).size(14).text_size(TEXT_SIZE),
         checkbox(app.app_prefs.dnd).label("Do not disturb (no incoming sounds or notifications)").on_toggle(Msg::SetDnd).size(14).text_size(TEXT_SIZE),
         checkbox(app.app_prefs.embeds).label("Show imgur images in chat").on_toggle(Msg::ToggleEmbeds).size(14).text_size(TEXT_SIZE),
+        checkbox(app.app_prefs.timestamps).label("Always show timestamps").on_toggle(Msg::ToggleTimestamps).size(14).text_size(TEXT_SIZE),
+        checkbox(app.app_prefs.custom_titlebar).label("Kordus title bar (off: Windows title bar)").on_toggle(Msg::ToggleTitlebar).size(14).text_size(TEXT_SIZE),
+        hline(rule_line),
+        heading(app, "NOTIFICATIONS", 16.0),
+        checkbox(app.app_prefs.notify_pings).label("Pop-up when someone pings me or says a highlight word").on_toggle(Msg::ToggleNotifyPings).size(14).text_size(TEXT_SIZE),
+        checkbox(app.app_prefs.notify_all).label("Pop-up for every message in the open room while Kordus is in the background").on_toggle(Msg::ToggleNotifyAll).size(14).text_size(TEXT_SIZE),
+        highlights_editor(app, s),
+        ignored_list(s),
         dbutton("Download my data", false, Some(Msg::Takeout)),
         dbutton("Delete my account", false, Some(Msg::AskDeleteAccount)),
         link_button("Privacy Policy", Msg::OpenUrl(format!("{BASE_URL}/privacypolicy.html"))),
@@ -954,6 +1140,34 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session) -> El<'a> {
     ]
     .spacing(8);
     dialog_frame(app, Some("Settings"), 400.0, body.into())
+}
+
+fn highlights_editor<'a>(app: &'a App, s: &'a Session) -> El<'a> {
+    let mut words = row![label("Highlight words:")].spacing(4).align_y(Vertical::Center);
+    if app.app_prefs.highlights.is_empty() {
+        words = words.push(label("none").color(MUTED));
+    }
+    for w in &app.app_prefs.highlights {
+        words = words.push(button(label(format!("{w} ×"))).padding([1, 6]).style(dialog_button(false)).on_press(Msg::RemoveHighlight(w.clone())));
+    }
+    let add = row![
+        text_input("add a word…", &s.highlight_input).on_input(Msg::HighlightInput).on_submit(Msg::AddHighlight).size(TEXT_SIZE).padding(3),
+        dbutton("Add", false, Some(Msg::AddHighlight)),
+    ]
+    .spacing(4);
+    column![words.wrap(), add].spacing(4).into()
+}
+
+fn ignored_list<'a>(s: &'a Session) -> El<'a> {
+    if s.prefs.ignored.is_empty() {
+        return label("Ignored users: none (/ignore name)").color(MUTED).into();
+    }
+    let mut r = row![label("Ignored users:")].spacing(4).align_y(Vertical::Center);
+    for id in &s.prefs.ignored {
+        let name = s.model.profiles.get(id).map(|p| p.user.display_name().to_owned()).unwrap_or_else(|| format!("#{id}"));
+        r = r.push(button(label(format!("{name} ×"))).padding([1, 6]).style(dialog_button(false)).on_press(Msg::Unignore(*id)));
+    }
+    r.wrap().into()
 }
 
 fn games_row<'a>(app: &'a App, owned: &[i64]) -> El<'a> {

@@ -1,0 +1,23 @@
+[package]
+name = "kordus-cli"
+description = "Command-line Kordus client for scripts and bots"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kordus-cli"
+path = "src/main.rs"
+
+[dependencies]
+kordus-api.workspace = true
+kordus-auth.workspace = true
+kordus-storage.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+qrcode = { version = "0.13", default-features = false }
+directories = "6"

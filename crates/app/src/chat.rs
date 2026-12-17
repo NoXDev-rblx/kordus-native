@@ -222,6 +222,16 @@ impl ChatModel {
     }
 
     /// Switches room and returns true if it changed.
+    /// `/clear`: drops a room's messages from this view (the server keeps them).
+    pub fn clear_room(&mut self, id: RoomId) {
+        self.messages.retain(|m| m.msg.room != id);
+        if let Some(r) = self.rooms.get_mut(&id) {
+            r.unread = 0;
+            r.mentions = 0;
+        }
+        self.unread_index = None;
+    }
+
     pub fn switch_room(&mut self, id: RoomId) -> bool {
         let changed = self.current != Some(id);
         self.current = Some(id);

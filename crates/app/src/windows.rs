@@ -1,0 +1,92 @@
+//! Window settings for the three kinds of windows: the boot (splash) window,
+//! the main window, and pop-up notifications.
+
+use iced::window::{self, Level, Position, Settings};
+use iced::{Point, Size};
+
+pub const SPLASH: Size = Size::new(300.0, 340.0);
+pub const POPUP: Size = Size::new(360.0, 96.0);
+/// Most pop-ups shown at once; older ones are closed first.
+pub const MAX_POPUPS: usize = 3;
+/// Gap from the screen corner, above the taskbar.
+const MARGIN: f32 = 16.0;
+const TASKBAR: f32 = 48.0;
+
+pub fn splash() -> Settings {
+    Settings {
+        size: SPLASH,
+        position: Position::Centered,
+        resizable: false,
+        decorations: false,
+        icon: crate::tray::window_icon(),
+        exit_on_close_request: false,
+        ..Default::default()
+    }
+}
+
+pub fn main(custom_titlebar: bool) -> Settings {
+    Settings {
+        size: Size::new(1280.0, 860.0),
+        min_size: Some(Size::new(900.0, 560.0)),
+        position: Position::Centered,
+        decorations: !custom_titlebar,
+        icon: crate::tray::window_icon(),
+        exit_on_close_request: false,
+        #[cfg(windows)]
+        platform_specific: window::settings::PlatformSpecific { undecorated_shadow: true, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+fn corner(slot: usize, monitor: Size) -> Point {
+    Point::new(
+        monitor.width - POPUP.width - MARGIN,
+        monitor.height - TASKBAR - MARGIN - (slot as f32 + 1.0) * (POPUP.height + 8.0),
+    )
+}
+
+/// Pop-up window for stack position `slot` (0 = lowest). Created hidden and
+/// then shown without taking focus (see [`show_without_focus`]).
+pub fn popup(slot: usize) -> Settings {
+    const POS: [fn(Size, Size) -> Point; MAX_POPUPS] = [|_, m| corner(0, m), |_, m| corner(1, m), |_, m| corner(2, m)];
+    Settings {
+        size: POPUP,
+        position: Position::SpecificWith(POS[slot.min(MAX_POPUPS - 1)]),
+        resizable: false,
+        decorations: false,
+        visible: !cfg!(windows),
+        level: Level::AlwaysOnTop,
+        icon: crate::tray::window_icon(),
+        exit_on_close_request: false,
+        #[cfg(windows)]
+        platform_specific: window::settings::PlatformSpecific { skip_taskbar: true, undecorated_shadow: true, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// Shows a hidden window without activating it, so a notification never
+/// steals focus from whatever the user is doing (a game, a call, typing).
+pub fn show_without_focus<T: Send + 'static>(id: window::Id, done: T) -> iced::Task<T> {
+    window::run(id, move |w| {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::RawWindowHandle;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+            };
+            if let Ok(h) = w.window_handle() {
+                if let RawWindowHandle::Win32(h) = h.as_raw() {
+                    let hwnd = h.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                    // SAFETY: plain Win32 calls on a live window handle owned by this process.
+                    unsafe {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = w;
+        done
+    })
+}

@@ -23,6 +23,20 @@ use crate::imgur;
 use crate::sound::{self, Sfx};
 use crate::tray::{self, TrayAction};
 
+/// Commands handled by this app (not sent to the server). IRC-style.
+pub const LOCAL_COMMANDS: [(&str, &str, &str); 10] = [
+    ("join", "(room)", "Switch to a room by name"),
+    ("whois", "(user)", "Show someone's profile"),
+    ("nick", "(name)", "Change your name"),
+    ("clear", "", "Clear this room's messages on your screen"),
+    ("ignore", "(user)", "Hide someone's messages on this device"),
+    ("unignore", "(user)", "Show someone's messages again"),
+    ("highlight", "[word]", "Add or remove a highlight word, or list them"),
+    ("dnd", "", "Do not disturb"),
+    ("online", "", "Turn Do not disturb off"),
+    ("ignored", "", "List ignored users"),
+];
+
 /// Away after 15 minutes without input (web client: `getActivity`).
 const AWAY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// An unfocused window counts as 10 extra idle minutes (web: `document.hidden`).
@@ -48,6 +62,15 @@ pub struct App {
     /// A tray icon exists, so closing the window hides it instead of quitting.
     pub tray: bool,
     pub hidden: bool,
+    /// The main window, once the boot screen is done.
+    pub main_window: Option<window::Id>,
+    /// Boot screen window and when it opened.
+    pub splash: Option<(window::Id, Instant)>,
+    /// Pop-up notification windows, oldest first.
+    pub popups: Vec<Popup>,
+    pub maximized: bool,
+    /// What the boot screen says it is doing.
+    pub boot_status: String,
     img_http: reqwest::Client,
     next_gen: u64,
 }
@@ -59,6 +82,8 @@ pub struct Assets {
     pub banner: Option<image::Handle>,
     pub steam_button: Option<image::Handle>,
     pub games: HashMap<i64, image::Handle>,
+    /// The app logo (tray icon art), for the title bar, boot screen and pop-ups.
+    pub app_icon: Option<image::Handle>,
 }
 
 pub enum Screen {
@@ -112,6 +137,21 @@ pub struct Session {
     pub dirty: bool,
     pub requested_profiles: HashSet<UserId>,
     pub picker: Option<Picker>,
+    /// Messages sent this session, for Up/Down recall (newest last).
+    pub sent: Vec<String>,
+    pub history_pos: Option<usize>,
+    pub highlight_input: String,
+}
+
+/// A pop-up notification window.
+#[derive(Debug, Clone)]
+pub struct Popup {
+    pub id: window::Id,
+    pub title: String,
+    pub body: String,
+    pub room: Option<RoomId>,
+    pub born: Instant,
+    pub slot: usize,
 }
 
 /// Emoji picker state: selected group, or a search.
@@ -200,7 +240,7 @@ pub enum Msg {
     LoggedOut,
     // environment
     Activity,
-    Focus(bool),
+    Focus(window::Id, bool),
     Shift(bool),
     Tick,
     PresenceTick,
@@ -208,6 +248,26 @@ pub enum Msg {
     CloseRequested(window::Id),
     Saved_,
     DismissToast,
+    // round 3: windows
+    SplashTick,
+    CloseMain,
+    MainOpened,
+    PopupClicked(window::Id),
+    PopupClose(window::Id),
+    WindowDrag,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowResize(window::Direction),
+    ToggleTitlebar(bool),
+    ToggleNotifyPings(bool),
+    ToggleNotifyAll(bool),
+    ToggleTimestamps(bool),
+    HighlightInput(String),
+    AddHighlight,
+    RemoveHighlight(String),
+    Unignore(UserId),
+    HistoryPrev,
+    HistoryNext,
     // round 2: status, sounds, tray, embeds, emoji
     Tray(TrayAction),
     SetDnd(bool),
@@ -262,6 +322,11 @@ impl App {
             embeds: HashMap::new(),
             tray,
             hidden: false,
+            main_window: None,
+            splash: None,
+            popups: Vec::new(),
+            maximized: false,
+            boot_status: "Starting…".into(),
             img_http: reqwest::Client::builder()
                 .user_agent(kordus_api::USER_AGENT)
                 .redirect(reqwest::redirect::Policy::none())
@@ -293,7 +358,22 @@ impl App {
             }
         }
         let avatar_tasks = app.fetch_account_avatars();
-        (app, Task::batch([load_assets, next, avatar_tasks, Task::perform(load_sounds, |_| Msg::Noop)]))
+        app.assets.app_icon = tray::logo_rgba(128).map(|px| image::Handle::from_rgba(128, 128, px));
+        let first_window = if cfg!(feature = "preview") && std::env::var_os("KORDUS_PREVIEW").is_some() && std::env::var_os("KORDUS_PREVIEW_SPLASH").is_none() {
+            app.open_main()
+        } else {
+            let (id, open) = window::open(crate::windows::splash());
+            app.splash = Some((id, Instant::now()));
+            open.map(|_| Msg::Noop)
+        };
+        #[cfg(feature = "preview")]
+        let first_window = if std::env::var_os("KORDUS_PREVIEW_POPUP").is_some() {
+            let p = app.popup("bravo pinged you in hall".into(), "@native_tester look at this 🔥 it's the new tower record".into(), Some(30));
+            Task::batch([first_window, p])
+        } else {
+            first_window
+        };
+        (app, Task::batch([first_window, load_assets, next, avatar_tasks, Task::perform(load_sounds, |_| Msg::Noop)]))
     }
 
     fn gen(&mut self) -> u64 {
@@ -305,7 +385,13 @@ impl App {
         LoginState { gen: self.gen(), flow: None, challenge: None, qr: None, phase: LoginPhase::Idle, reason }
     }
 
-    pub fn title(&self) -> String {
+    pub fn title(&self, id: window::Id) -> String {
+        if self.splash.is_some_and(|(w, _)| w == id) {
+            return "Kordus".into();
+        }
+        if let Some(p) = self.popups.iter().find(|p| p.id == id) {
+            return p.title.clone();
+        }
         if let Screen::Chat(s) = &self.screen {
             let unread = s.model.total_unread();
             if !self.focused && unread > 0 {
@@ -397,6 +483,9 @@ impl App {
             dirty: false,
             requested_profiles: HashSet::new(),
             picker: None,
+            sent: Vec::new(),
+            history_pos: None,
+            highlight_input: String::new(),
         }));
         let client = self.http.clone();
         Task::perform(
@@ -538,15 +627,80 @@ impl App {
 
     fn show_window(&mut self) -> Task<Msg> {
         self.hidden = false;
-        window::latest().and_then(|id| {
-            Task::batch([window::set_mode(id, window::Mode::Windowed), window::minimize(id, false), window::gain_focus(id)])
-        })
+        match self.main_window {
+            Some(id) => Task::batch([window::set_mode(id, window::Mode::Windowed), window::minimize(id, false), window::gain_focus(id)]),
+            None if self.splash.is_some() => Task::none(),
+            None => self.open_main(),
+        }
+    }
+
+    fn open_main(&mut self) -> Task<Msg> {
+        let (id, open) = window::open(crate::windows::main(self.app_prefs.custom_titlebar));
+        self.main_window = Some(id);
+        self.focused = true;
+        open.map(|_| Msg::MainOpened)
+    }
+
+    /// The boot screen stays until the chat is ready (history received),
+    /// sign-in is needed, the connection failed, or 12 s passed.
+    fn boot_ready(&mut self) -> bool {
+        let Some((_, since)) = self.splash else { return false };
+        let elapsed = since.elapsed();
+        if elapsed < Duration::from_millis(1200) {
+            return false;
+        }
+        #[cfg(feature = "preview")]
+        if std::env::var_os("KORDUS_PREVIEW_SPLASH").is_some() && elapsed < Duration::from_secs(10) {
+            self.boot_status = "Connecting…".into();
+            return false;
+        }
+        let (ready, status) = match &self.screen {
+            Screen::Loading => (false, "Starting…".to_owned()),
+            Screen::Chat(s) => match &s.conn {
+                _ if s.model.history_received => (true, "Ready".into()),
+                Conn::Checking => (false, "Checking your session…".into()),
+                Conn::Connecting(n) if *n > 1 => (false, format!("Connecting… (attempt {n})")),
+                Conn::Connecting(_) | Conn::Connected => (false, "Connecting…".into()),
+                Conn::Retrying { .. } | Conn::Failed(_) => (true, "Could not connect".into()),
+            },
+            _ => (true, "Ready".into()),
+        };
+        self.boot_status = status;
+        ready || elapsed > Duration::from_secs(12)
+    }
+
+    /// Shows a pop-up notification (never steals focus).
+    fn popup(&mut self, title: String, body: String, room: Option<RoomId>) -> Task<Msg> {
+        let mut tasks = Vec::new();
+        if self.popups.len() >= crate::windows::MAX_POPUPS {
+            let old = self.popups.remove(0);
+            tasks.push(window::close(old.id));
+        }
+        let used: Vec<usize> = self.popups.iter().map(|p| p.slot).collect();
+        let slot = (0..crate::windows::MAX_POPUPS).find(|i| !used.contains(i)).unwrap_or(0);
+        let (id, open) = window::open(crate::windows::popup(slot));
+        let body: String = body.chars().take(160).collect();
+        self.popups.push(Popup { id, title, body, room, born: Instant::now(), slot });
+        tasks.push(open.then(move |id| crate::windows::show_without_focus(id, Msg::Noop)));
+        Task::batch(tasks)
     }
 
     fn quit(&mut self) -> Task<Msg> {
         let save = self.save_snapshot_task();
         self.stop_session();
         save.chain(iced::exit())
+    }
+
+    /// Started with `--hidden` (e.g. from Windows startup): stay in the tray.
+    fn hidden_start(&self) -> bool {
+        self.tray && std::env::args().any(|a| a == "--hidden")
+    }
+
+    fn main_id(&self) -> Task<window::Id> {
+        match self.main_window {
+            Some(id) => Task::done(id),
+            None => Task::none(),
+        }
     }
 
     fn send(&self, cmd: Command) {
@@ -749,14 +903,29 @@ impl App {
                 save
             }
             Msg::TabComplete => {
-                let Screen::Chat(s) = &self.screen else { return Task::none() };
+                let Screen::Chat(s) = &mut self.screen else { return Task::none() };
                 let input = s.composer.text();
-                let input = input.trim_end_matches('\n');
+                let input = input.trim_end_matches('\n').to_owned();
+                let last_word = input.rsplit(char::is_whitespace).next().unwrap_or("");
+                if let Some(prefix) = last_word.strip_prefix('@') {
+                    // IRC-style nick completion: people in this room first, then everyone known.
+                    let prefix = prefix.to_lowercase();
+                    let room = s.model.current.unwrap_or(-2);
+                    let mut names: Vec<String> = s.model.users_in(room).iter().map(|p| p.user.display_name().to_owned()).collect();
+                    names.extend(s.model.profiles.values().map(|p| p.user.display_name().to_owned()));
+                    if let Some(name) = names.into_iter().find(|n| !n.is_empty() && n.to_lowercase().starts_with(&prefix)) {
+                        let text = format!("{}@{name} ", &input[..input.len() - last_word.len()]);
+                        s.composer = text_editor::Content::with_text(&text);
+                        s.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                    }
+                    return Task::none();
+                }
                 let last = COMMANDS
                     .iter()
+                    .chain(LOCAL_COMMANDS.iter())
                     .filter(|(name, _, _)| {
                         let full = format!("/{name}");
-                        input.starts_with(&full) || full.starts_with(input)
+                        input.starts_with(&full) || full.starts_with(input.as_str())
                     })
                     .last()
                     .map(|(n, _, _)| (*n).to_owned());
@@ -1216,7 +1385,10 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::Focus(f) => {
+            Msg::Focus(id, f) => {
+                if self.main_window != Some(id) {
+                    return Task::none();
+                }
                 self.focused = f;
                 if let Screen::Chat(s) = &mut self.screen {
                     if f {
@@ -1235,12 +1407,22 @@ impl App {
                 self.shift = v;
                 Task::none()
             }
-            Msg::Tick => Task::none(),
+            Msg::Tick => {
+                // Pop-ups close after 7 s.
+                let (old, keep): (Vec<Popup>, Vec<Popup>) = std::mem::take(&mut self.popups).into_iter().partition(|p| p.born.elapsed() > Duration::from_secs(7));
+                self.popups = keep;
+                Task::batch(old.into_iter().map(|p| window::close(p.id)))
+            }
             Msg::PresenceTick => {
                 self.update_presence();
                 Task::none()
             }
             Msg::SaveTick => self.save_snapshot_task(),
+            Msg::CloseRequested(id) if self.popups.iter().any(|p| p.id == id) => {
+                self.popups.retain(|p| p.id != id);
+                window::close(id)
+            }
+            Msg::CloseRequested(id) if self.splash.is_some_and(|(w, _)| w == id) => self.quit(),
             Msg::CloseRequested(id) => {
                 if self.tray {
                     // Keep running in the notification area.
@@ -1251,9 +1433,109 @@ impl App {
                     }
                     return self.save_snapshot_task().chain(window::set_mode(id, window::Mode::Hidden));
                 }
-                let save = self.save_snapshot_task();
-                self.stop_session();
-                save.chain(window::close(id))
+                let _ = id;
+                self.quit()
+            }
+            Msg::SplashTick => {
+                if !self.boot_ready() {
+                    return Task::none();
+                }
+                let Some((splash, _)) = self.splash.take() else { return Task::none() };
+                let open = if self.hidden_start() { Task::none() } else { self.open_main() };
+                Task::batch([open, window::close(splash)])
+            }
+            Msg::MainOpened => scroll_to_bottom(),
+            Msg::CloseMain => match self.main_window {
+                Some(id) => self.update(Msg::CloseRequested(id)),
+                None => Task::none(),
+            },
+            Msg::PopupClicked(id) => {
+                let room = self.popups.iter().find(|p| p.id == id).and_then(|p| p.room);
+                self.popups.retain(|p| p.id != id);
+                let mut t = vec![window::close(id), self.show_window()];
+                if let Some(r) = room {
+                    t.push(Task::done(Msg::SwitchRoom(r)));
+                }
+                Task::batch(t)
+            }
+            Msg::PopupClose(id) => {
+                self.popups.retain(|p| p.id != id);
+                window::close(id)
+            }
+            Msg::WindowDrag => self.main_id().then(window::drag),
+            Msg::WindowMinimize => self.main_id().then(|id| window::minimize(id, true)),
+            Msg::WindowToggleMaximize => {
+                self.maximized = !self.maximized;
+                let m = self.maximized;
+                self.main_id().then(move |id| window::maximize(id, m))
+            }
+            Msg::WindowResize(dir) => self.main_id().then(move |id| window::drag_resize(id, dir)),
+            Msg::ToggleTitlebar(v) => {
+                self.app_prefs.custom_titlebar = v;
+                self.save_app_prefs();
+                self.main_id().then(window::toggle_decorations)
+            }
+            Msg::ToggleNotifyPings(v) => {
+                self.app_prefs.notify_pings = v;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleNotifyAll(v) => {
+                self.app_prefs.notify_all = v;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleTimestamps(v) => {
+                self.app_prefs.timestamps = v;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::HighlightInput(v) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.highlight_input = v;
+                }
+                Task::none()
+            }
+            Msg::AddHighlight => {
+                let Screen::Chat(s) = &mut self.screen else { return Task::none() };
+                let w = std::mem::take(&mut s.highlight_input).trim().to_lowercase();
+                if !w.is_empty() && !self.app_prefs.highlights.contains(&w) {
+                    self.app_prefs.highlights.push(w);
+                    self.save_app_prefs();
+                }
+                Task::none()
+            }
+            Msg::RemoveHighlight(w) => {
+                self.app_prefs.highlights.retain(|x| *x != w);
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::Unignore(id) => {
+                let Screen::Chat(s) = &mut self.screen else { return Task::none() };
+                s.prefs.ignored.retain(|u| *u != id);
+                let (account, prefs) = (s.account, s.prefs.clone());
+                self.with_store(|st| st.set_preferences(account, &prefs));
+                Task::none()
+            }
+            Msg::HistoryPrev | Msg::HistoryNext => {
+                let Screen::Chat(s) = &mut self.screen else { return Task::none() };
+                if s.sent.is_empty() {
+                    return Task::none();
+                }
+                let next = match (msg_is_prev(&msg), s.history_pos) {
+                    (true, None) => Some(s.sent.len() - 1),
+                    (true, Some(0)) => Some(0),
+                    (true, Some(i)) => Some(i - 1),
+                    (false, Some(i)) if i + 1 < s.sent.len() => Some(i + 1),
+                    (false, _) => None,
+                };
+                s.history_pos = next;
+                s.composer = match next {
+                    Some(i) => text_editor::Content::with_text(&s.sent[i]),
+                    None => text_editor::Content::new(),
+                };
+                s.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                Task::none()
             }
             Msg::Tray(a) => match a {
                 TrayAction::Show => self.show_window(),
@@ -1369,6 +1651,110 @@ impl App {
         Task::none()
     }
 
+    /// Shows a local-only info line in the current room.
+    fn info(&mut self, room: RoomId, text: String) {
+        if let Screen::Chat(s) = &mut self.screen {
+            s.model.push_local(Message { id: None, created: None, kind: MessageType::Activity, room, text, user: None, extra: None, resolve: None }, None);
+        }
+    }
+
+    fn find_user(&self, name: &str) -> Option<UserId> {
+        let Screen::Chat(s) = &self.screen else { return None };
+        let n = name.trim_start_matches('@').to_lowercase();
+        s.model.profiles.values().find(|p| p.user.display_name().to_lowercase() == n).map(|p| p.id)
+    }
+
+    fn local_command(&mut self, name: &str, arg: &str, room: RoomId) -> Task<Msg> {
+        match name {
+            "join" => {
+                let Screen::Chat(s) = &self.screen else { return Task::none() };
+                let want = arg.trim_start_matches('#').to_lowercase();
+                let found = s.model.rooms.values().find(|r| r.room.name.to_lowercase() == want).or_else(|| s.model.rooms.values().find(|r| r.room.name.to_lowercase().contains(&want)));
+                match found.map(|r| r.room.id) {
+                    Some(id) if !want.is_empty() => Task::done(Msg::SwitchRoom(id)),
+                    _ => {
+                        self.info(room, format!("No room called \"{arg}\"."));
+                        Task::none()
+                    }
+                }
+            }
+            "whois" => match self.find_user(arg) {
+                Some(id) => Task::done(Msg::ShowProfile(id)),
+                None => {
+                    self.info(room, format!("No user called \"{arg}\" is known yet."));
+                    Task::none()
+                }
+            },
+            "nick" => {
+                let n = sanitize_name(arg);
+                if n.is_empty() {
+                    self.info(room, format!("Usage: /nick name (letters, digits, . ~ _ -, up to {NAME_MAX})"));
+                    return Task::none();
+                }
+                Task::done(Msg::OpenProfile).chain(Task::done(Msg::ProfileName(n))).chain(Task::done(Msg::SubmitName))
+            }
+            "clear" => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.model.clear_room(room);
+                }
+                Task::none()
+            }
+            "ignore" | "unignore" => {
+                let Some(id) = self.find_user(arg) else {
+                    self.info(room, format!("No user called \"{arg}\" is known yet."));
+                    return Task::none();
+                };
+                let Screen::Chat(s) = &mut self.screen else { return Task::none() };
+                if id == s.account {
+                    return Task::none();
+                }
+                let on = name == "ignore";
+                s.prefs.ignored.retain(|u| *u != id);
+                if on {
+                    s.prefs.ignored.push(id);
+                }
+                let (account, prefs) = (s.account, s.prefs.clone());
+                self.with_store(|st| st.set_preferences(account, &prefs));
+                self.info(room, if on { format!("Ignoring {arg}. Their messages are hidden on this device. /unignore {arg} to undo.") } else { format!("No longer ignoring {arg}.") });
+                Task::none()
+            }
+            "ignored" => {
+                let Screen::Chat(s) = &self.screen else { return Task::none() };
+                let names: Vec<String> = s.prefs.ignored.iter().map(|id| s.model.profiles.get(id).map(|p| p.user.display_name().to_owned()).unwrap_or_else(|| format!("#{id}"))).collect();
+                let line = if names.is_empty() { "You are not ignoring anyone.".into() } else { format!("Ignored: {}", names.join(", ")) };
+                self.info(room, line);
+                Task::none()
+            }
+            "highlight" => {
+                let w = arg.trim().to_lowercase();
+                if w.is_empty() {
+                    let line = if self.app_prefs.highlights.is_empty() { "No highlight words. /highlight word adds one.".into() } else { format!("Highlight words: {}", self.app_prefs.highlights.join(", ")) };
+                    self.info(room, line);
+                } else if self.app_prefs.highlights.contains(&w) {
+                    self.app_prefs.highlights.retain(|x| *x != w);
+                    self.save_app_prefs();
+                    self.info(room, format!("Removed highlight \"{w}\"."));
+                } else {
+                    self.app_prefs.highlights.push(w.clone());
+                    self.save_app_prefs();
+                    self.info(room, format!("Messages with \"{w}\" now ping you."));
+                }
+                Task::none()
+            }
+            "dnd" => {
+                self.set_dnd(true);
+                self.info(room, "Do not disturb is on.".into());
+                Task::none()
+            }
+            "online" => {
+                self.set_dnd(false);
+                self.info(room, "You are Online.".into());
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
     fn send_message(&mut self) -> Task<Msg> {
         let Screen::Chat(s) = &mut self.screen else { return Task::none() };
         let text = s.composer.text().trim_end_matches('\n').to_owned();
@@ -1377,7 +1763,19 @@ impl App {
             return Task::none();
         }
         let Some(room) = s.model.current else { return Task::none() };
+        if s.sent.last() != Some(&text) {
+            s.sent.push(text.clone());
+            if s.sent.len() > 100 {
+                s.sent.remove(0);
+            }
+        }
+        s.history_pos = None;
         let first = text.split('\n').next().unwrap_or("").split(' ').next().unwrap_or("");
+        if let Some((name, _, _)) = LOCAL_COMMANDS.iter().find(|(name, _, _)| format!("/{name}") == first) {
+            let arg = text[first.len()..].trim().to_owned();
+            s.composer = text_editor::Content::new();
+            return self.local_command(name, &arg, room);
+        }
         let command = COMMANDS.iter().find(|(name, _, _)| format!("/{name}") == first);
         let sfx = if command.is_some() { Sfx::Command } else { Sfx::Send };
         let p = &self.app_prefs;
@@ -1389,6 +1787,10 @@ impl App {
             Some(("help", _, _)) => {
                 let mut list = String::from("Here's a list of the available commands:");
                 for (name, args, help) in COMMANDS {
+                    list.push_str(&format!("\n/{name}{} - {help}", if args.is_empty() { String::new() } else { format!(" {args}") }));
+                }
+                list.push_str("\nKordus Native commands (only on your device):");
+                for (name, args, help) in LOCAL_COMMANDS {
                     list.push_str(&format!("\n/{name}{} - {help}", if args.is_empty() { String::new() } else { format!(" {args}") }));
                 }
                 s.model.push_local(
@@ -1488,27 +1890,36 @@ impl App {
             SockEvent::Message(m) => {
                 let history = s.model.history_received;
                 let me = s.model.me.id;
+                let room = m.room;
+                let sender = m.user.as_ref().and_then(|u| u.id);
+                let ignored = sender.is_some_and(|id| s.prefs.ignored.contains(&id));
                 let sfx = incoming_sound(&m, me);
                 let plain: String = crate::format::format(&m.text, m.extra.as_ref().and_then(|e| e.users.as_deref()), me).into_iter().map(|p| p.text).collect();
-                let notice = (m.user.as_ref().map(|u| u.display_name().to_owned()).unwrap_or_else(|| "Kordus".into()), plain);
-                let room_name = s.model.rooms.get(&m.room).map(|r| r.room.name.clone());
+                let highlighted = history && sender.is_some() && sender != Some(me) && matches_highlight(&plain, &self.app_prefs.highlights);
+                let who = m.user.as_ref().map(|u| u.display_name().to_owned()).unwrap_or_else(|| "Kordus".into());
+                let room_name = s.model.rooms.get(&room).map(|r| r.room.name.clone()).unwrap_or_else(|| "Kordus".into());
+                let kind = m.kind;
                 let r = s.model.ingest(m, focused);
                 s.dirty = true;
                 let dnd = self.app_prefs.dnd;
                 let mut tasks = Vec::new();
-                if r.mentioned_me {
+                if ignored {
+                    // Hidden on this device: no sound, no notification.
+                } else if r.mentioned_me || highlighted {
                     self.play(Sfx::Ping);
                     if !focused && !dnd {
-                        let title = match room_name {
-                            Some(room) => format!("{} pinged you in {room}", notice.0),
-                            None => format!("{} pinged you", notice.0),
-                        };
-                        crate::notify::mention(title, notice.1);
-                        tasks.push(window::latest().and_then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational))));
+                        let title = if r.mentioned_me { format!("{who} pinged you in {room_name}") } else { format!("{who} in {room_name}") };
+                        if self.app_prefs.notify_pings {
+                            tasks.push(self.popup(title, plain, Some(room)));
+                        }
+                        tasks.push(self.main_id().then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational))));
                     }
                 } else if history && r.shown_in_current {
                     if let Some(sfx) = sfx {
                         self.play(sfx);
+                    }
+                    if !focused && !dnd && self.app_prefs.notify_all && sender != Some(me) && kind != MessageType::Activity {
+                        tasks.push(self.popup(format!("{who} in {room_name}"), plain, Some(room)));
                     }
                 }
                 tasks.push(self.fetch_visible());
@@ -1578,11 +1989,34 @@ impl App {
             subs.push(time::every(Duration::from_secs(60)).map(|_| Msg::PresenceTick));
             subs.push(time::every(Duration::from_secs(120)).map(|_| Msg::SaveTick));
         }
+        if self.splash.is_some() {
+            subs.push(time::every(Duration::from_millis(250)).map(|_| Msg::SplashTick));
+        }
+        if !self.popups.is_empty() {
+            subs.push(time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
+        }
         if self.toast.is_some() {
             subs.push(time::every(Duration::from_secs(6)).map(|_| Msg::DismissToast));
         }
         Subscription::batch(subs)
     }
+}
+
+fn msg_is_prev(m: &Msg) -> bool {
+    matches!(m, Msg::HistoryPrev)
+}
+
+/// Whether `text` contains one of the highlight words (case-insensitive, whole word).
+pub fn matches_highlight(text: &str, words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').collect();
+    words.iter().any(|w| {
+        let w = w.to_lowercase();
+        if w.contains(' ') { lower.contains(&w) } else { tokens.iter().any(|t| *t == w) }
+    })
 }
 
 /// Web client's choice of sound for a message from someone else in the open room.
@@ -1637,8 +2071,8 @@ static LAST_ACTIVITY_MS: AtomicI64 = AtomicI64::new(0);
 /// message every 5 s so idle tracking does not cause re-renders.
 fn env_event(ev: Event, _status: event::Status, id: window::Id) -> Option<Msg> {
     match ev {
-        Event::Window(window::Event::Focused) => Some(Msg::Focus(true)),
-        Event::Window(window::Event::Unfocused) => Some(Msg::Focus(false)),
+        Event::Window(window::Event::Focused) => Some(Msg::Focus(id, true)),
+        Event::Window(window::Event::Unfocused) => Some(Msg::Focus(id, false)),
         Event::Window(window::Event::CloseRequested) => Some(Msg::CloseRequested(id)),
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Msg::Shift(m.shift())),
         Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
@@ -1655,5 +2089,19 @@ fn env_event(ev: Event, _status: event::Status, id: window::Id) -> Option<Msg> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_highlight;
+
+    #[test]
+    fn highlight_words_match_whole_words() {
+        let w = vec!["kuba".to_string(), "new tower".to_string()];
+        assert!(matches_highlight("hey Kuba!", &w));
+        assert!(matches_highlight("a NEW TOWER record", &w));
+        assert!(!matches_highlight("kubas", &w));
+        assert!(!matches_highlight("anything", &[]));
     }
 }

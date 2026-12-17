@@ -68,6 +68,9 @@ pub fn session() -> Session {
         online_since: Instant::now(),
         dirty: false,
         requested_profiles: HashSet::new(),
+        sent: Vec::new(),
+        history_pos: None,
+        highlight_input: String::new(),
         picker: std::env::var_os("KORDUS_PREVIEW_PICKER").map(|_| crate::app::Picker::default()),
     }
 }
