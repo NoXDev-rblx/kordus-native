@@ -1,0 +1,17 @@
+[package]
+name = "kordus-auth"
+description = "Steam QR sign-in for Kordus and OS-keyring session storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kordus-api.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+rand.workspace = true
+zeroize = "1"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }

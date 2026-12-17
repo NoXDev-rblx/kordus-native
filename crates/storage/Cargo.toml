@@ -1,0 +1,13 @@
+[package]
+name = "kordus-storage"
+description = "Local SQLite cache and account list (no secrets)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kordus-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }

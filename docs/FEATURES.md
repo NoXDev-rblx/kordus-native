@@ -1,0 +1,48 @@
+# Feature Checklist
+
+Scope = what the Kordus web client does (inspected 2026-12-17). Status:
+✅ implemented · 🧪 implemented, awaiting a live test on Windows · ⏸ not implemented (reason given).
+
+| Feature (web client) | Kordus Native | Notes |
+|---|---|---|
+| Steam sign-in | 🧪 | Steam QR sign-in, then Kordus's own OpenID confirmation (AUTHENTICATION.md) |
+| Persistent session, auto-restore | 🧪 | Cookie in Windows Credential Manager; checked with `GET /` on start |
+| Session expiry → sign in again | ✅ | Redirect to `/login` or a refused socket clears the saved session |
+| Log out | ✅ | Calls `/logout`, deletes the credential and cache |
+| Multiple accounts / switcher | ✅ | Accounts screen + Settings → Accounts (native addition, required by the project brief) |
+| Room list, order, unread "(n)", red when mentioned | ✅ | |
+| "N people are here" | ✅ | |
+| Read-only staff rooms | ✅ | Composer hidden when `minrole` > your role |
+| Room header "name \| summary" + live date/time | ✅ | |
+| Message history (all retained), 256 per page, load older on scroll | ✅ | |
+| Live messages, deletes | ✅ | |
+| Message types: user, error, announcement, activity, MOTD | ✅ | |
+| Formatting `**b**` `*i*` `_i_` `__u__`, `\` escapes | ✅ | Same parser rules, unit-tested |
+| `%user%` / `%mention%`, highlight when you're mentioned | ✅ | Clickable → profile |
+| Pending echo (30% opacity until the server confirms) | ✅ | |
+| Unread separator, window title "(n!) Kordus Client" | ✅ | Plus taskbar flash on a mention while unfocused |
+| Hover: timestamp, report, delete (same permission rules) | ✅ | Shift = delete without confirmation |
+| Report dialog with reason | ✅ | |
+| Composer: 400 chars, Enter sends, Shift+Enter newline, B/I/U | ✅ | |
+| Slash-command popup, Tab completion, `/help` (local) | ✅ | `/me`, `/shoot`, `/tower` are sent to the server |
+| Room users: avatar, name, Online/Away, role tint | ✅ | Avatars from Steam CDN, cached on disk |
+| "N users online" | ✅ | |
+| Presence: Online / Away after 15 min idle (+10 when unfocused) | ✅ | Same thresholds as the web client |
+| Profile popup: role banner, avatar, joined date, ID, Tester/Gambler, bio, owned games | ✅ | |
+| Edit name (16 chars, allowed charset, confirmation) | ✅ | |
+| Edit bio (400 chars, saved on close) | ✅ | |
+| Name color picker (16 random HSL swatches) | ✅ | |
+| Rules acceptance dialog | ✅ | Stored per account locally, like the web client's localStorage |
+| Ban state: "Banned for …", composer hidden | ✅ | From the page's `me.banned` and the `ego` event |
+| Settings: 4:3 aspect ratio | ✅ | With the side banner art |
+| Settings: Download my data | ✅ | Saved to your Downloads folder |
+| Settings: Delete my account (DELETE / GAMBLE) | ✅ | Same delays and server event |
+| Privacy policy link | ✅ | Opens in the system browser |
+| Reconnect after network loss | ✅ | Backoff 1–30 s; resumes with `init(since)` |
+| Offline start from cache | ✅ | Clearly labelled as saved data until the server answers |
+| Sound effects (+ volume, incoming-sound toggle) | ⏸ | Web client uses `.opus` files; needs an Opus decoder. Planned next. |
+| Typing indicators | ⏸ | Mentioned in the privacy policy but not present in the current client or protocol |
+| Moderator tools beyond delete (ban UI) | ⏸ | Not visible to a regular account; could not be inspected |
+| Marquee / custom style / admin HTML in messages | ⏸ | Rendered as plain text on purpose (no HTML engine) |
+| Easter eggs | ⏸ | Intentionally not reproduced |
+| Mobile layout | n/a | Desktop app; window has a minimum size instead |
