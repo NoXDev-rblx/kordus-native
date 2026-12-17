@@ -242,17 +242,18 @@ impl SteamQrLogin {
         let html = page.text().await?;
         let params = input_value(&html, "openidparams").ok_or_else(|| LoginError::OpenId("sign-in form not found (Steam session missing)".into()))?;
         let nonce = input_value(&html, "nonce").ok_or_else(|| LoginError::OpenId("form nonce not found".into()))?;
-        let resp = self
-            .steam
-            .post(KORDUS_OPENID_URL)
-            .form(&[
-                ("action", "steam_openid_login"),
-                ("openid.mode", "checkid_setup"),
-                ("openidparams", params.as_str()),
-                ("nonce", nonce.as_str()),
-            ])
-            .send()
-            .await?;
+        // Steam's form posts multipart data to the bare /openid/login URL (verified in the browser);
+        // posting to the URL with the query string just re-renders the page.
+        let action = form_action(&html, "openidForm").unwrap_or_else(|| OPENID_ACTION.to_owned());
+        if !action.starts_with("https://steamcommunity.com/") {
+            return Err(LoginError::OpenId(format!("unexpected form target {}", host_of(&action))));
+        }
+        let form = reqwest::multipart::Form::new()
+            .text("action", "steam_openid_login")
+            .text("openid.mode", "checkid_setup")
+            .text("openidparams", params)
+            .text("nonce", nonce);
+        let resp = self.steam.post(&action).multipart(form).send().await?;
         match redirect_target(&resp) {
             Some(loc) if loc.starts_with(&format!("{BASE_URL}/callback")) => Ok(loc),
             Some(loc) => Err(LoginError::OpenId(format!("unexpected redirect to {}", host_of(&loc)))),
@@ -287,6 +288,19 @@ async fn exchange_callback(callback: &str) -> Result<Secret, LoginError> {
             Err(LoginError::Kordus(reason))
         }
     }
+}
+
+const OPENID_ACTION: &str = "https://steamcommunity.com/openid/login";
+
+/// Reads the `action` attribute of the `<form>` with the given id.
+pub fn form_action(html: &str, id: &str) -> Option<String> {
+    let at = html.find(&format!("id=\"{id}\""))?;
+    let start = html[..at].rfind("<form")?;
+    let end = at + html[at..].find('>')?;
+    let tag = &html[start..end];
+    let v = tag.find("action=\"")? + 8;
+    let e = v + tag[v..].find('"')?;
+    Some(tag[v..e].replace("&amp;", "&")).filter(|a| !a.is_empty())
 }
 
 /// Reads `value="…"` of the `<input>` whose `name` is `name`.
@@ -324,7 +338,7 @@ mod tests {
 
     #[test]
     fn reads_openid_form_fields() {
-        let html = r#"<form id="openidForm" name="loginForm" method="POST">
+        let html = r#"<form enctype="multipart/form-data" action="https://steamcommunity.com/openid/login" method="POST" name="loginForm" id="openidForm">
             <input type="hidden" name="action" value="steam_openid_login">
             <input type="hidden" name="openid.mode" value="checkid_setup">
             <input type="hidden" name="openidparams" value="eyJvcGVuaWQ=">
@@ -333,6 +347,7 @@ mod tests {
         assert_eq!(input_value(html, "openidparams").as_deref(), Some("eyJvcGVuaWQ="));
         assert_eq!(input_value(html, "nonce").as_deref(), Some("abc123"));
         assert_eq!(input_value(html, "missing"), None);
+        assert_eq!(form_action(html, "openidForm").as_deref(), Some("https://steamcommunity.com/openid/login"));
     }
 
     #[test]
