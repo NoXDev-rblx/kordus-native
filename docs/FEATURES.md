@@ -52,3 +52,11 @@ Scope = what the Kordus web client does (inspected 2026-12-17). Status:
 | Marquee / custom style / admin HTML in messages | ⏸ | Rendered as plain text on purpose (no HTML engine) |
 | Easter eggs | ⏸ | Intentionally not reproduced |
 | Mobile layout | n/a | Desktop app; window has a minimum size instead |
+
+## v0.4.0
+- Settings in tabs: General, Appearance, Chat, Notifications, Rich presence, Accounts.
+- Five themes: Kordus, Terminal, IRC Classic (`[time] <nick>` lines), Blurple and Aubergine (grouped messages with avatars).
+- Reply from the hover menu: sends `*Reply to @name "quote"*` on the first line; replies show as a quote line.
+- Rich presence in the bio: custom text, detected app or Steam game, or the Spotify song (scrolling a few characters per update), plus local time and uptime. Updates at most every 20 s (default 30 s) and only when the text changes; the original bio is restored on quit or when turned off.
+- Search the room (Ctrl+F), jump to a room (Ctrl+K), Alt+Up/Down between rooms, jump-to-latest button, copy message, per-room drafts.
+- Hide activity lines, 12/24-hour clock, UI scale, quiet hours, start with Windows, start hidden in the tray.

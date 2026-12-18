@@ -180,6 +180,19 @@ fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
     out
 }
 
+/// Splits a reply made by [`crate::app::reply_text`]: `*Reply to @name "quote"*`
+/// on the first line, then the message. Returns (name, quote, rest).
+pub fn split_reply(text: &str) -> Option<(&str, &str, &str)> {
+    let (first, rest) = text.split_once('\n')?;
+    let inner = first.trim().strip_prefix("*Reply to @")?.strip_suffix('*')?;
+    let (name, quoted) = inner.split_once(' ')?;
+    let quote = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, quote, rest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +244,17 @@ mod tests {
         // Observed: "%user% shoots  - BANG!" with users [shooter, {}]
         let users = vec![User { id: Some(1), name: Some("KNOX".into()), ..Default::default() }, User::default()];
         assert_eq!(plain(&format("%user% shoots %user% - BANG!", Some(&users), 0)), "KNOX shoots  - BANG!");
+    }
+
+    #[test]
+    fn reply_round_trip() {
+        let t = crate::app::reply_text("Tester", "Hi bro how you do...", "good, you?");
+        assert_eq!(t, "*Reply to @Tester \"Hi bro how you do...\"*\ngood, you?");
+        assert_eq!(split_reply(&t), Some(("Tester", "Hi bro how you do...", "good, you?")));
+        assert_eq!(split_reply("hello\nworld"), None);
+        let long = "x".repeat(370);
+        let r = crate::app::reply_text("a", &"q".repeat(40), &long);
+        assert!(r.chars().count() <= 400 && r.starts_with("*Reply to @a"));
+        assert_eq!(crate::app::reply_text("a", "q", &"y".repeat(399)), "y".repeat(399));
     }
 }

@@ -36,6 +36,7 @@ pub fn session() -> Session {
     }
     push(30, MessageType::User, Some(a.clone()), "admins have a red mark 😀👍🏽 🇵🇱 ❤️ family: 👨‍👩‍👧 and **bold 🔥**", None);
     push(30, MessageType::User, Some(b.clone()), "check this https://i.imgur.com/AbCdE12.png lol", None);
+    push(30, MessageType::User, Some(b.clone()), "*Reply to @alpha \"admins have a red mark 😀👍🏽 🇵🇱 ❤️ fami...\"*\nnice emoji support", None);
     push(30, MessageType::User, Some(c.clone()), "%mention% moderators have a green one", Some(MessageExtra { users: Some(vec![user(325, "native_tester", Role::User, "#8139fa")]), mentions: Some(vec![325]), ..Default::default() }));
     push(30, MessageType::Activity, Some(b.clone()), "%user% adds a floor to the tower, it is now 44 floors high.", Some(MessageExtra { users: Some(vec![b.clone()]), tower: Some("place".into()), ..Default::default() }));
     push(30, MessageType::Error, None, "%user% gambles with their account - blank.", Some(MessageExtra { users: Some(vec![b.clone()]), gamble: Some("blank".into()), ..Default::default() }));
@@ -72,6 +73,12 @@ pub fn session() -> Session {
         history_pos: None,
         highlight_input: String::new(),
         picker: std::env::var_os("KORDUS_PREVIEW_PICKER").map(|_| crate::app::Picker::default()),
+        replying: std::env::var_os("KORDUS_PREVIEW_REPLY").map(|_| ("alpha".into(), "admins have a red mark...".into())),
+        search: std::env::var("KORDUS_PREVIEW_SEARCH").ok(),
+        switcher: std::env::var("KORDUS_PREVIEW_SWITCHER").ok(),
+        drafts: Default::default(),
+        away_from_bottom: std::env::var_os("KORDUS_PREVIEW_AWAY").is_some(),
+        presence: Default::default(),
     }
 }
 

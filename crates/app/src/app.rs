@@ -141,6 +141,39 @@ pub struct Session {
     pub sent: Vec<String>,
     pub history_pos: Option<usize>,
     pub highlight_input: String,
+    /// Replying to (name, short quote).
+    pub replying: Option<(String, String)>,
+    /// Ctrl+F filter for the open room.
+    pub search: Option<String>,
+    /// Ctrl+K quick room switcher query.
+    pub switcher: Option<String>,
+    /// Unsent text per room.
+    pub drafts: HashMap<RoomId, String>,
+    /// Scrolled up away from the newest messages.
+    pub away_from_bottom: bool,
+    pub presence: PresenceState,
+}
+
+/// Bio status updater state.
+#[derive(Debug, Default)]
+pub struct PresenceState {
+    pub last_sent: Option<Instant>,
+    pub last_bio: Option<String>,
+    pub step: usize,
+    /// Latest detected status (app / song / custom), before scrolling.
+    pub status: Option<String>,
+    /// The bio is being managed (status lines on top of `base_bio`).
+    pub managing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Appearance,
+    Chat,
+    Notifications,
+    Presence,
+    Accounts,
 }
 
 /// A pop-up notification window.
@@ -179,7 +212,7 @@ pub struct Picker {
 }
 
 pub enum Dialog {
-    Settings,
+    Settings(SettingsTab),
     Profile { name: String, bio: text_editor::Content, original_bio: String, confirm_name: Option<String> },
     Color { choices: Vec<(f32, f32, f32)>, hovered: Option<usize> },
     Popup(UserId),
@@ -265,6 +298,34 @@ pub enum Msg {
     CloseRequested(window::Id),
     Saved_,
     DismissToast,
+    // round 4
+    SettingsTab(SettingsTab),
+    SetTheme(usize),
+    SetScale(f32),
+    ToggleClock24(bool),
+    ToggleHideActivity(bool),
+    ToggleQuietHours(bool),
+    QuietFrom(u8),
+    QuietTo(u8),
+    ToggleAutostart(bool),
+    ToggleStartMinimized(bool),
+    PresenceMode(u8),
+    PresenceCustom(String),
+    TogglePresenceScroll(bool),
+    PresenceInterval(u32),
+    ToggleBioClock(bool),
+    PresencePoll,
+    PresenceDetected(Option<String>),
+    ReplyTo(String, String),
+    CancelReply,
+    CopyText(String),
+    ToggleSearch,
+    SearchInput(String),
+    ToggleSwitcher,
+    SwitcherInput(String),
+    SwitcherPick(Option<RoomId>),
+    RoomStep(i32),
+    JumpToLatest,
     // round 3: windows
     SplashTick,
     CloseMain,
@@ -318,6 +379,7 @@ impl App {
         let accounts = store.accounts().unwrap_or_default();
         let active = store.active_account().ok().flatten();
         let app_prefs = store.preferences(0).unwrap_or_default();
+        crate::theme::set_theme(app_prefs.theme);
         let http = kordus_api::http::client();
         let (player, load_sounds) = sound::Player::start(http.clone(), paths.cache.join("audio"));
         let tray = tray::install(app_prefs.dnd);
@@ -368,6 +430,23 @@ impl App {
         if std::env::var_os("KORDUS_PREVIEW").is_some() {
             app.screen = Screen::Chat(Box::new(crate::preview::session()));
             app.embeds.extend(crate::preview::embeds());
+            if let Some(t) = std::env::var("KORDUS_PREVIEW_THEME").ok().and_then(|t| t.parse().ok()) {
+                app.app_prefs.theme = t;
+                crate::theme::set_theme(t);
+            }
+            if let Ok(t) = std::env::var("KORDUS_PREVIEW_SETTINGS") {
+                let tab = match t.as_str() {
+                    "appearance" => SettingsTab::Appearance,
+                    "chat" => SettingsTab::Chat,
+                    "notifications" => SettingsTab::Notifications,
+                    "presence" => SettingsTab::Presence,
+                    "accounts" => SettingsTab::Accounts,
+                    _ => SettingsTab::General,
+                };
+                if let Screen::Chat(s) = &mut app.screen {
+                    s.dialog = Some(Dialog::Settings(tab));
+                }
+            }
             if std::env::var_os("KORDUS_PREVIEW_DIALOG").is_some() {
                 if let Screen::Chat(s) = &mut app.screen {
                     s.dialog = Some(Dialog::Popup(1));
@@ -504,6 +583,12 @@ impl App {
             sent: Vec::new(),
             history_pos: None,
             highlight_input: String::new(),
+            replying: None,
+            search: None,
+            switcher: None,
+            drafts: HashMap::new(),
+            away_from_bottom: false,
+            presence: PresenceState::default(),
         }));
         let client = self.http.clone();
         Task::perform(
@@ -595,6 +680,15 @@ impl App {
         if let Some(room) = s.model.current {
             hashes.extend(s.model.users_in(room).iter().filter_map(|p| p.user.pfphash.clone()));
         }
+        if crate::theme::pal().layout == crate::theme::Layout::Cozy {
+            for cm in s.model.visible().0 {
+                if let Some(id) = cm.msg.user.as_ref().and_then(|u| u.id) {
+                    hashes.extend(s.model.profiles.get(&id).and_then(|p| p.user.pfphash.clone()));
+                }
+            }
+        }
+        hashes.sort();
+        hashes.dedup();
         if let Some(Dialog::Popup(id)) = &s.dialog {
             hashes.extend(s.model.profiles.get(id).and_then(|p| p.user.pfphash.clone()));
         }
@@ -624,10 +718,29 @@ impl App {
     /// (web `playSound`: incoming sounds can be muted separately).
     fn play(&self, sfx: Sfx) {
         let p = &self.app_prefs;
-        if !p.sfx || (sfx.incoming() && (!p.sfxinc || p.dnd)) {
+        if !p.sfx || (sfx.incoming() && (!p.sfxinc || self.dnd_active())) {
             return;
         }
         self.sound.play(sfx, p.sfxvol);
+    }
+
+    /// Do not disturb, set by hand or by quiet hours.
+    pub fn dnd_active(&self) -> bool {
+        self.app_prefs.dnd || self.in_quiet_hours()
+    }
+
+    pub fn in_quiet_hours(&self) -> bool {
+        let p = &self.app_prefs;
+        if !p.quiet_hours || p.quiet_from == p.quiet_to {
+            return false;
+        }
+        use chrono::Timelike;
+        let h = chrono::Local::now().hour() as u8;
+        if p.quiet_from < p.quiet_to {
+            h >= p.quiet_from && h < p.quiet_to
+        } else {
+            h >= p.quiet_from || h < p.quiet_to
+        }
     }
 
     fn set_dnd(&mut self, dnd: bool) {
@@ -718,9 +831,113 @@ impl App {
     }
 
     fn quit(&mut self) -> Task<Msg> {
+        self.restore_bio();
         let save = self.save_snapshot_task();
         self.stop_session();
-        save.chain(iced::exit())
+        let wait = Task::perform(tokio::time::sleep(Duration::from_millis(400)), |_| Msg::Noop);
+        save.chain(wait).chain(iced::exit())
+    }
+
+    /// Puts your own bio back (without the status lines).
+    fn restore_bio(&mut self) {
+        if let Screen::Chat(s) = &mut self.screen {
+            if s.presence.managing {
+                if let (Some(sock), Some(base)) = (&s.socket, s.prefs.base_bio.clone()) {
+                    sock.send(Command::Update(ProfileField::Bio, base));
+                }
+                s.presence = PresenceState::default();
+            }
+        }
+    }
+
+    pub fn presence_enabled(&self) -> bool {
+        self.app_prefs.presence_mode != 0 || self.app_prefs.bio_clock
+    }
+
+    /// Sends the bio with status lines when it changed and the interval allows.
+    fn presence_update(&mut self, detected: Option<String>) {
+        let enabled = self.presence_enabled();
+        let p = self.app_prefs.clone();
+        let store = self.store.clone();
+        let Screen::Chat(s) = &mut self.screen else { return };
+        if s.conn != Conn::Connected || !s.model.history_received {
+            return;
+        }
+        if !enabled {
+            if s.presence.managing {
+                if let (Some(sock), Some(base)) = (&s.socket, s.prefs.base_bio.clone()) {
+                    sock.send(Command::Update(ProfileField::Bio, base));
+                }
+                s.presence = PresenceState::default();
+            }
+            return;
+        }
+        if !s.presence.managing {
+            // First time: remember the bio as written (needs the full profile).
+            let server_bio = s.model.profiles.get(&s.account).filter(|pr| pr.full).map(|pr| pr.user.bio.clone().unwrap_or_default());
+            let Some(server_bio) = server_bio else {
+                if let Some(sock) = &s.socket {
+                    sock.send(Command::Profile(s.account));
+                }
+                return;
+            };
+            s.prefs.base_bio = Some(crate::presence::strip_header(&server_bio).to_owned());
+            s.presence.managing = true;
+            if let Ok(st) = store.lock() {
+                let _ = st.set_preferences(s.account, &s.prefs);
+            }
+        }
+        let interval = Duration::from_secs(p.presence_interval.max(crate::presence::MIN_INTERVAL) as u64);
+        let status_changed = s.presence.status != detected;
+        s.presence.status = detected.clone();
+        if s.presence.last_sent.is_some_and(|t| t.elapsed() < interval) {
+            return;
+        }
+        if status_changed {
+            s.presence.step = 0;
+        }
+        let line = detected.map(|d| if p.presence_scroll && p.presence_mode == 3 { crate::presence::marquee(&d, s.presence.step) } else { crate::presence::ellipsize(&d, crate::presence::SCROLL_WIDTH + 12) });
+        let clock = p.bio_clock.then(|| crate::presence::clock_line(s.online_since.elapsed(), p.clock_24h));
+        let base = s.prefs.base_bio.clone().unwrap_or_default();
+        let bio = crate::presence::compose(line.as_deref(), clock.as_deref(), &base, BIO_MAX);
+        if s.presence.last_bio.as_deref() == Some(bio.as_str()) {
+            return;
+        }
+        if let Some(sock) = &s.socket {
+            sock.send(Command::Update(ProfileField::Bio, bio.clone()));
+        }
+        s.presence.last_bio = Some(bio);
+        s.presence.last_sent = Some(Instant::now());
+        if p.presence_scroll && p.presence_mode == 3 {
+            // A few characters per update, so a song name gets through in a few minutes.
+            s.presence.step += 3;
+        }
+    }
+
+    /// UI scale: only the main window; pop-ups and the boot screen keep their size.
+    pub fn scale(&self, id: window::Id) -> f32 {
+        if self.main_window == Some(id) {
+            self.app_prefs.ui_scale.clamp(0.8, 1.5)
+        } else {
+            1.0
+        }
+    }
+
+    /// What the top of the bio looks like with the current settings.
+    pub fn presence_preview(&self, s: &Session) -> String {
+        let p = &self.app_prefs;
+        let status = match p.presence_mode {
+            1 => Some(custom_status(&p.presence_custom)).filter(|c| !c.is_empty()),
+            2 | 3 => s.presence.status.clone(),
+            _ => None,
+        };
+        let line = status.map(|d| if p.presence_scroll && p.presence_mode == 3 { crate::presence::marquee(&d, s.presence.step) } else { crate::presence::ellipsize(&d, crate::presence::SCROLL_WIDTH + 12) });
+        let clock = p.bio_clock.then(|| crate::presence::clock_line(s.online_since.elapsed(), p.clock_24h));
+        let base = s.prefs.base_bio.clone().or_else(|| s.model.profiles.get(&s.account).and_then(|pr| pr.user.bio.clone()).map(|b| crate::presence::strip_header(&b).to_owned())).unwrap_or_default();
+        if line.is_none() && clock.is_none() {
+            return String::new();
+        }
+        crate::presence::compose(line.as_deref(), clock.as_deref(), &base, BIO_MAX)
     }
 
     /// Started with `--hidden` (e.g. from Windows startup): stay in the tray.
@@ -766,6 +983,24 @@ impl App {
 
     fn switch_room(&mut self, room: RoomId) -> Task<Msg> {
         let Screen::Chat(s) = &mut self.screen else { return Task::none() };
+        if let Some(old) = s.model.current {
+            if old != room {
+                let text = s.composer.text().trim_end_matches('\n').to_owned();
+                if text.is_empty() {
+                    s.drafts.remove(&old);
+                } else {
+                    s.drafts.insert(old, text);
+                }
+                s.composer = match s.drafts.get(&room) {
+                    Some(d) => text_editor::Content::with_text(d),
+                    None => text_editor::Content::new(),
+                };
+                s.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                s.replying = None;
+                s.search = None;
+            }
+        }
+        s.away_from_bottom = false;
         s.model.switch_room(room);
         s.hovered = None;
         s.prefs.last_room = Some(room);
@@ -1106,6 +1341,8 @@ impl App {
                     if more && vp.absolute_offset_reversed().y < 200.0 && vp.content_bounds().height > vp.bounds().height {
                         s.model.visible_limit += PAGE_SIZE;
                     }
+                    // Offsets are measured from the bottom (anchored list).
+                    s.away_from_bottom = vp.absolute_offset().y > 400.0;
                 }
                 Task::none()
             }
@@ -1203,17 +1440,31 @@ impl App {
             }
 
             // ---- dialogs
+            Msg::CloseDialog if matches!(&self.screen, Screen::Chat(s) if s.dialog.is_none() && (s.switcher.is_some() || s.search.is_some() || s.replying.is_some() || s.picker.is_some())) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    if s.switcher.take().is_none() && s.picker.take().is_none() && s.search.take().is_none() {
+                        s.replying = None;
+                    }
+                }
+                Task::none()
+            }
             Msg::CloseDialog => self.close_dialog(),
             Msg::OpenSettings => {
                 if let Screen::Chat(s) = &mut self.screen {
-                    s.dialog = Some(Dialog::Settings);
+                    s.dialog = Some(Dialog::Settings(SettingsTab::General));
                 }
                 self.fetch_account_avatars()
             }
             Msg::OpenProfile => {
                 if let Screen::Chat(s) = &mut self.screen {
                     let me = s.model.profiles.get(&s.account).cloned().unwrap_or_default();
-                    let bio = me.user.bio.clone().unwrap_or_default();
+                    let server_bio = me.user.bio.clone().unwrap_or_default();
+                    // With the status lines on, edit only your own part of the bio.
+                    let bio = if s.presence.managing {
+                        s.prefs.base_bio.clone().unwrap_or_else(|| crate::presence::strip_header(&server_bio).to_owned())
+                    } else {
+                        server_bio
+                    };
                     s.dialog = Some(Dialog::Profile {
                         name: s.model.me.name.clone(),
                         bio: text_editor::Content::with_text(&bio),
@@ -1468,6 +1719,196 @@ impl App {
                 let _ = id;
                 self.quit()
             }
+            Msg::SettingsTab(t) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.dialog = Some(Dialog::Settings(t));
+                }
+                Task::none()
+            }
+            Msg::SetTheme(i) => {
+                self.app_prefs.theme = i;
+                crate::theme::set_theme(i);
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::SetScale(v) => {
+                self.app_prefs.ui_scale = ((v * 20.0).round() / 20.0).clamp(0.8, 1.5);
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleClock24(v) => {
+                self.app_prefs.clock_24h = v;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleHideActivity(v) => {
+                self.app_prefs.hide_activity = v;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleQuietHours(v) => {
+                self.app_prefs.quiet_hours = v;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::QuietFrom(h) => {
+                self.app_prefs.quiet_from = h % 24;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::QuietTo(h) => {
+                self.app_prefs.quiet_to = h % 24;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleAutostart(v) => {
+                match crate::windows::set_autostart(v, self.app_prefs.start_minimized) {
+                    Ok(()) => self.app_prefs.autostart = v,
+                    Err(e) => self.toast = Some(format!("Could not change startup: {e}")),
+                }
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleStartMinimized(v) => {
+                self.app_prefs.start_minimized = v;
+                if self.app_prefs.autostart {
+                    let _ = crate::windows::set_autostart(true, v);
+                }
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::PresenceMode(m) => {
+                self.app_prefs.presence_mode = m;
+                self.save_app_prefs();
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.presence.last_sent = None;
+                }
+                Task::done(Msg::PresencePoll)
+            }
+            Msg::PresenceCustom(t) => {
+                self.app_prefs.presence_custom = t.chars().take(80).collect();
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::TogglePresenceScroll(v) => {
+                self.app_prefs.presence_scroll = v;
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::PresenceInterval(v) => {
+                self.app_prefs.presence_interval = v.max(crate::presence::MIN_INTERVAL);
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ToggleBioClock(v) => {
+                self.app_prefs.bio_clock = v;
+                self.save_app_prefs();
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.presence.last_sent = None;
+                }
+                Task::done(Msg::PresencePoll)
+            }
+            Msg::PresencePoll => {
+                let mode = self.app_prefs.presence_mode;
+                let custom = custom_status(&self.app_prefs.presence_custom);
+                if !self.presence_enabled() {
+                    self.presence_update(None);
+                    return Task::none();
+                }
+                match mode {
+                    1 => Task::done(Msg::PresenceDetected((!custom.is_empty()).then_some(custom))),
+                    2 | 3 => Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let list = crate::presence::windows_list();
+                                if mode == 3 {
+                                    crate::presence::spotify(&list)
+                                } else {
+                                    crate::presence::pick_app(&list)
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        },
+                        Msg::PresenceDetected,
+                    ),
+                    _ => Task::done(Msg::PresenceDetected(None)),
+                }
+            }
+            Msg::PresenceDetected(d) => {
+                self.presence_update(d);
+                Task::none()
+            }
+            Msg::ReplyTo(name, text) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.replying = Some((name, reply_quote(&text)));
+                }
+                iced::widget::operation::focus(crate::view::COMPOSER_ID)
+            }
+            Msg::CancelReply => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.replying = None;
+                }
+                Task::none()
+            }
+            Msg::CopyText(t) => {
+                self.toast = Some("Copied".into());
+                iced::clipboard::write(t)
+            }
+            Msg::ToggleSearch => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.search = if s.search.is_some() { None } else { Some(String::new()) };
+                    if s.search.is_some() {
+                        return iced::widget::operation::focus(crate::view::SEARCH_ID);
+                    }
+                }
+                Task::none()
+            }
+            Msg::SearchInput(q) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.search = Some(q);
+                }
+                Task::none()
+            }
+            Msg::ToggleSwitcher => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.switcher = if s.switcher.is_some() { None } else { Some(String::new()) };
+                    if s.switcher.is_some() {
+                        return iced::widget::operation::focus(crate::view::SWITCHER_ID);
+                    }
+                }
+                Task::none()
+            }
+            Msg::SwitcherInput(q) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.switcher = Some(q);
+                }
+                Task::none()
+            }
+            Msg::SwitcherPick(room) => {
+                let Screen::Chat(s) = &mut self.screen else { return Task::none() };
+                let q = s.switcher.take().unwrap_or_default().to_lowercase();
+                let pick = room.or_else(|| s.model.sorted_rooms().into_iter().find(|r| r.room.name.to_lowercase().contains(&q)).map(|r| r.room.id));
+                match pick {
+                    Some(r) => self.update(Msg::SwitchRoom(r)),
+                    None => Task::none(),
+                }
+            }
+            Msg::RoomStep(d) => {
+                let Screen::Chat(s) = &self.screen else { return Task::none() };
+                let ids: Vec<RoomId> = s.model.sorted_rooms().into_iter().map(|r| r.room.id).collect();
+                let Some(cur) = s.model.current.and_then(|c| ids.iter().position(|i| *i == c)) else { return Task::none() };
+                let next = (cur as i32 + d).rem_euclid(ids.len() as i32) as usize;
+                self.update(Msg::SwitchRoom(ids[next]))
+            }
+            Msg::JumpToLatest => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    s.away_from_bottom = false;
+                    s.model.unread_index = None;
+                }
+                scroll_to_bottom()
+            }
             Msg::SplashTick => {
                 if !self.boot_ready() {
                     return Task::none();
@@ -1673,8 +2114,19 @@ impl App {
         let Screen::Chat(s) = &mut self.screen else { return Task::none() };
         if let Some(Dialog::Profile { bio, original_bio, .. }) = &s.dialog {
             let new_bio = bio.text().trim_end_matches('\n').to_owned();
-            if let Some(sock) = &s.socket {
-                if new_bio != *original_bio {
+            let changed = new_bio != *original_bio;
+            if s.presence.managing {
+                if changed {
+                    // Keep the status lines; the next update re-sends the bio with them.
+                    s.prefs.base_bio = Some(new_bio);
+                    s.presence.last_sent = None;
+                    s.presence.last_bio = None;
+                    let (account, prefs) = (s.account, s.prefs.clone());
+                    self.with_store(|st| st.set_preferences(account, &prefs));
+                    return Task::done(Msg::PresencePoll);
+                }
+            } else if let Some(sock) = &s.socket {
+                if changed {
                     sock.send(Command::Update(ProfileField::Bio, new_bio));
                 }
                 sock.send(Command::Profile(s.account));
@@ -1789,7 +2241,7 @@ impl App {
 
     fn send_message(&mut self) -> Task<Msg> {
         let Screen::Chat(s) = &mut self.screen else { return Task::none() };
-        let text = s.composer.text().trim_end_matches('\n').to_owned();
+        let mut text = s.composer.text().trim_end_matches('\n').to_owned();
         s.model.unread_index = None;
         if text.is_empty() || !s.model.can_write_current() {
             return Task::none();
@@ -1802,6 +2254,14 @@ impl App {
             }
         }
         s.history_pos = None;
+        if let Some(r) = s.model.current {
+            s.drafts.remove(&r);
+        }
+        if !text.starts_with('/') {
+            if let Some((name, quote)) = s.replying.take() {
+                text = reply_text(&name, &quote, &text);
+            }
+        }
         let first = text.split('\n').next().unwrap_or("").split(' ').next().unwrap_or("");
         if let Some((name, _, _)) = LOCAL_COMMANDS.iter().find(|(name, _, _)| format!("/{name}") == first) {
             let arg = text[first.len()..].trim().to_owned();
@@ -1938,7 +2398,7 @@ impl App {
                     .or_else(|| m.user.as_ref().and_then(|u| u.pfphash.clone()));
                 let r = s.model.ingest(m, focused);
                 s.dirty = true;
-                let dnd = self.app_prefs.dnd;
+                let dnd = self.dnd_active();
                 let mut tasks = Vec::new();
                 if ignored {
                     // Hidden on this device: no sound, no notification.
@@ -2027,6 +2487,9 @@ impl App {
             subs.push(time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
             subs.push(time::every(Duration::from_secs(60)).map(|_| Msg::PresenceTick));
             subs.push(time::every(Duration::from_secs(120)).map(|_| Msg::SaveTick));
+            if self.presence_enabled() {
+                subs.push(time::every(Duration::from_secs(5)).map(|_| Msg::PresencePoll));
+            }
         }
         if self.splash.is_some() {
             subs.push(time::every(Duration::from_millis(250)).map(|_| Msg::SplashTick));
@@ -2038,6 +2501,54 @@ impl App {
             subs.push(time::every(Duration::from_secs(6)).map(|_| Msg::DismissToast));
         }
         Subscription::batch(subs)
+    }
+}
+
+/// Short quote of a message for a reply: its text without an earlier reply
+/// line, at most 40 characters.
+/// Custom status text without a typed "Playing:" prefix.
+pub fn custom_status(t: &str) -> String {
+    let t = t.trim();
+    t.strip_prefix("Playing:").map(str::trim).unwrap_or(t).to_owned()
+}
+
+pub fn reply_quote(text: &str) -> String {
+    let body = match crate::format::split_reply(text) {
+        Some((_, _, rest)) => rest,
+        None => text,
+    };
+    let one_line: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut q: String = one_line.chars().take(40).collect();
+    if one_line.chars().count() > 40 {
+        q.push_str("...");
+    }
+    q
+}
+
+/// `*Reply to @name "quote"*` + newline + the message, kept under the length limit.
+pub fn reply_text(name: &str, quote: &str, text: &str) -> String {
+    let mut q: String = quote
+        .chars()
+        .map(|c| match c {
+            '*' | '_' | '\\' => ' ',
+            '"' => '\'',
+            c => c,
+        })
+        .collect();
+    loop {
+        let full = format!("*Reply to @{name} \"{q}\"*\n{text}");
+        if full.chars().count() <= MESSAGE_MAX {
+            return full;
+        }
+        if q.is_empty() {
+            // No room for the reply line: send the message as it is.
+            return text.to_owned();
+        }
+        let n = q.chars().count().saturating_sub(8);
+        q = q.chars().take(n).collect::<String>();
+        if n > 0 {
+            q.push_str("...");
+        }
     }
 }
 
@@ -2116,6 +2627,16 @@ fn env_event(ev: Event, _status: event::Status, id: window::Id) -> Option<Msg> {
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Msg::Shift(m.shift())),
         Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
             Some(Msg::CloseDialog)
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. })
+            if modifiers.command() && (c.as_str() == "f" || c.as_str() == "k") =>
+        {
+            Some(if c.as_str() == "f" { Msg::ToggleSearch } else { Msg::ToggleSwitcher })
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(n), modifiers, .. })
+            if modifiers.alt() && matches!(n, keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowDown) =>
+        {
+            Some(Msg::RoomStep(if n == keyboard::key::Named::ArrowUp { -1 } else { 1 }))
         }
         Event::Mouse(mouse::Event::CursorMoved { .. }) | Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
             let now = chrono::Utc::now().timestamp_millis();

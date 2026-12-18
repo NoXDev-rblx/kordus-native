@@ -13,6 +13,7 @@ mod tray;
 mod windows;
 #[cfg(feature = "preview")]
 mod preview;
+mod presence;
 mod theme;
 mod view;
 
@@ -34,8 +35,9 @@ fn main() -> iced::Result {
         .title(app::App::title)
         .subscription(app::App::subscription)
         .theme(|_: &app::App, _| iced::Theme::Dark)
-        .style(|_, _| iced::theme::Style { background_color: theme::PAGE, text_color: theme::FG })
-        .default_font(theme::MONO)
+        .style(|_, _| iced::theme::Style { background_color: theme::PAGE(), text_color: theme::FG() })
+        .scale_factor(app::App::scale)
+        .default_font(theme::MONO())
         .font(emoji::FONT_BYTES)
         .antialiasing(true)
         .run()

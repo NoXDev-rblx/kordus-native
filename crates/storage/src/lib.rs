@@ -76,6 +76,31 @@ pub struct Preferences {
     pub ignored: Vec<UserId>,
     /// Always show message timestamps (not only on hover).
     pub timestamps: bool,
+    /// Theme index (0 Kordus, 1 Terminal, 2 IRC Classic, 3 Blurple, 4 Aubergine).
+    pub theme: usize,
+    /// UI zoom, 0.8–1.5.
+    pub ui_scale: f32,
+    pub clock_24h: bool,
+    /// Hide `/me`, tower and other activity lines.
+    pub hide_activity: bool,
+    /// Do not disturb automatically between these hours (local time).
+    pub quiet_hours: bool,
+    pub quiet_from: u8,
+    pub quiet_to: u8,
+    /// Windows: start with Windows, and start in the tray.
+    pub autostart: bool,
+    pub start_minimized: bool,
+    /// Bio status line: 0 off, 1 custom text, 2 detected app/game, 3 Spotify.
+    pub presence_mode: u8,
+    pub presence_custom: String,
+    /// Scroll long status lines one character per update.
+    pub presence_scroll: bool,
+    /// Seconds between bio updates (never below 20).
+    pub presence_interval: u32,
+    /// Add a "local time · uptime" line to the bio.
+    pub bio_clock: bool,
+    /// Per account: the bio as you wrote it, without the status lines.
+    pub base_bio: Option<String>,
 }
 
 impl Default for Preferences {
@@ -96,6 +121,21 @@ impl Default for Preferences {
             highlights: Vec::new(),
             ignored: Vec::new(),
             timestamps: false,
+            theme: 0,
+            ui_scale: 1.0,
+            clock_24h: true,
+            hide_activity: false,
+            quiet_hours: false,
+            quiet_from: 23,
+            quiet_to: 8,
+            autostart: false,
+            start_minimized: false,
+            presence_mode: 0,
+            presence_custom: String::new(),
+            presence_scroll: true,
+            presence_interval: 30,
+            bio_clock: false,
+            base_bio: None,
         }
     }
 }

@@ -92,3 +92,33 @@ pub fn show_without_focus<T: Send + 'static>(id: window::Id, done: T) -> iced::T
         done
     })
 }
+
+/// Starts Kordus with Windows (HKCU Run key). `minimized` adds `--hidden`,
+/// which starts in the tray.
+#[cfg(windows)]
+pub fn set_autostart(enabled: bool, minimized: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = wide("Kordus Native");
+    if !enabled {
+        // SAFETY: valid null-terminated UTF-16 strings.
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd = format!("\"{}\"{}", exe.display(), if minimized { " --hidden" } else { "" });
+    let value = wide(&cmd);
+    // SAFETY: valid strings; the size is in bytes including the terminator.
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, value.as_ptr() as *const _, (value.len() * 2) as u32) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("registry error {r}"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart(_enabled: bool, _minimized: bool) -> Result<(), String> {
+    Err("only available on Windows".into())
+}
