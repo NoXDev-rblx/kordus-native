@@ -147,11 +147,28 @@ pub struct Session {
 #[derive(Debug, Clone)]
 pub struct Popup {
     pub id: window::Id,
+    /// Sender's name (bold first line).
     pub title: String,
+    /// Small text after the name, e.g. "pinged you in hall".
+    pub context: String,
+    pub color: Option<String>,
+    pub avatar: Option<String>,
+    #[allow(dead_code)]
+    pub ping: bool,
     pub body: String,
     pub room: Option<RoomId>,
     pub born: Instant,
     pub slot: usize,
+}
+
+/// Who a pop-up is about.
+pub struct PopupFrom {
+    pub name: String,
+    pub context: String,
+    pub color: Option<String>,
+    pub avatar: Option<String>,
+    #[allow(dead_code)]
+    pub ping: bool,
 }
 
 /// Emoji picker state: selected group, or a search.
@@ -368,7 +385,8 @@ impl App {
         };
         #[cfg(feature = "preview")]
         let first_window = if std::env::var_os("KORDUS_PREVIEW_POPUP").is_some() {
-            let p = app.popup("bravo pinged you in hall".into(), "@native_tester look at this 🔥 it's the new tower record".into(), Some(30));
+            let from = PopupFrom { name: "bravo".into(), context: "pinged you in hall".into(), color: Some("#38fa97".into()), avatar: None, ping: true };
+            let p = app.popup(from, "@native_tester look at this 🔥 it's the new tower record".into(), Some(30));
             Task::batch([first_window, p])
         } else {
             first_window
@@ -670,8 +688,11 @@ impl App {
     }
 
     /// Shows a pop-up notification (never steals focus).
-    fn popup(&mut self, title: String, body: String, room: Option<RoomId>) -> Task<Msg> {
+    fn popup(&mut self, from: PopupFrom, body: String, room: Option<RoomId>) -> Task<Msg> {
         let mut tasks = Vec::new();
+        if let Some(h) = from.avatar.clone() {
+            tasks.push(self.fetch_avatar(h));
+        }
         if self.popups.len() >= crate::windows::MAX_POPUPS {
             let old = self.popups.remove(0);
             tasks.push(window::close(old.id));
@@ -680,7 +701,18 @@ impl App {
         let slot = (0..crate::windows::MAX_POPUPS).find(|i| !used.contains(i)).unwrap_or(0);
         let (id, open) = window::open(crate::windows::popup(slot));
         let body: String = body.chars().take(160).collect();
-        self.popups.push(Popup { id, title, body, room, born: Instant::now(), slot });
+        self.popups.push(Popup {
+            id,
+            title: from.name,
+            context: from.context,
+            color: from.color,
+            avatar: from.avatar,
+            ping: from.ping,
+            body,
+            room,
+            born: Instant::now(),
+            slot,
+        });
         tasks.push(open.then(move |id| crate::windows::show_without_focus(id, Msg::Noop)));
         Task::batch(tasks)
     }
@@ -1899,6 +1931,11 @@ impl App {
                 let who = m.user.as_ref().map(|u| u.display_name().to_owned()).unwrap_or_else(|| "Kordus".into());
                 let room_name = s.model.rooms.get(&room).map(|r| r.room.name.clone()).unwrap_or_else(|| "Kordus".into());
                 let kind = m.kind;
+                let color = m.user.as_ref().and_then(|u| u.color.clone());
+                let avatar = sender
+                    .and_then(|id| s.model.profiles.get(&id))
+                    .and_then(|p| p.user.pfphash.clone())
+                    .or_else(|| m.user.as_ref().and_then(|u| u.pfphash.clone()));
                 let r = s.model.ingest(m, focused);
                 s.dirty = true;
                 let dnd = self.app_prefs.dnd;
@@ -1908,9 +1945,10 @@ impl App {
                 } else if r.mentioned_me || highlighted {
                     self.play(Sfx::Ping);
                     if !focused && !dnd {
-                        let title = if r.mentioned_me { format!("{who} pinged you in {room_name}") } else { format!("{who} in {room_name}") };
+                        let context = if r.mentioned_me { format!("pinged you in {room_name}") } else { format!("in {room_name}") };
                         if self.app_prefs.notify_pings {
-                            tasks.push(self.popup(title, plain, Some(room)));
+                            let from = PopupFrom { name: who, context, color, avatar, ping: true };
+                            tasks.push(self.popup(from, plain, Some(room)));
                         }
                         tasks.push(self.main_id().then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational))));
                     }
@@ -1919,7 +1957,8 @@ impl App {
                         self.play(sfx);
                     }
                     if !focused && !dnd && self.app_prefs.notify_all && sender != Some(me) && kind != MessageType::Activity {
-                        tasks.push(self.popup(format!("{who} in {room_name}"), plain, Some(room)));
+                        let from = PopupFrom { name: who, context: format!("in {room_name}"), color, avatar, ping: false };
+                        tasks.push(self.popup(from, plain, Some(room)));
                     }
                 }
                 tasks.push(self.fetch_visible());

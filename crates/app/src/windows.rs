@@ -5,7 +5,7 @@ use iced::window::{self, Level, Position, Settings};
 use iced::{Point, Size};
 
 pub const SPLASH: Size = Size::new(300.0, 340.0);
-pub const POPUP: Size = Size::new(360.0, 96.0);
+pub const POPUP: Size = Size::new(340.0, 76.0);
 /// Most pop-ups shown at once; older ones are closed first.
 pub const MAX_POPUPS: usize = 3;
 /// Gap from the screen corner, above the taskbar.
@@ -20,6 +20,8 @@ pub fn splash() -> Settings {
         decorations: false,
         icon: crate::tray::window_icon(),
         exit_on_close_request: false,
+        #[cfg(windows)]
+        platform_specific: window::settings::PlatformSpecific { corner_preference: window::settings::platform::CornerPreference::DoNotRound, ..Default::default() },
         ..Default::default()
     }
 }
@@ -33,7 +35,7 @@ pub fn main(custom_titlebar: bool) -> Settings {
         icon: crate::tray::window_icon(),
         exit_on_close_request: false,
         #[cfg(windows)]
-        platform_specific: window::settings::PlatformSpecific { undecorated_shadow: true, ..Default::default() },
+        platform_specific: window::settings::PlatformSpecific { undecorated_shadow: true, corner_preference: window::settings::platform::CornerPreference::DoNotRound, ..Default::default() },
         ..Default::default()
     }
 }
@@ -59,7 +61,7 @@ pub fn popup(slot: usize) -> Settings {
         icon: crate::tray::window_icon(),
         exit_on_close_request: false,
         #[cfg(windows)]
-        platform_specific: window::settings::PlatformSpecific { skip_taskbar: true, undecorated_shadow: true, ..Default::default() },
+        platform_specific: window::settings::PlatformSpecific { skip_taskbar: true, undecorated_shadow: true, corner_preference: window::settings::platform::CornerPreference::DoNotRound, ..Default::default() },
         ..Default::default()
     }
 }

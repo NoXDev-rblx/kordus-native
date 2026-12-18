@@ -86,8 +86,12 @@ fn push_text<'a>(spans: &mut Vec<Span<'a, Link>>, text: &str, linkable: bool, st
 
 /// Plain text with Twemoji emoji (bios, previews).
 fn emoji_text<'a>(text: &str, size: f32, color: Color) -> El<'a> {
+    emoji_text_font(text, size, color, MONO)
+}
+
+fn emoji_text_font<'a>(text: &str, size: f32, color: Color, font: Font) -> El<'a> {
     let mut spans: Vec<Span<'a, Link>> = Vec::new();
-    push_text(&mut spans, text, true, &|sp| sp.color(color));
+    push_text(&mut spans, text, true, &|sp| sp.color(color).font(font));
     rich_text(spans).size(size).on_link_click(on_link).into()
 }
 
@@ -166,21 +170,59 @@ fn splash_frame(_: &iced::Theme) -> container::Style {
     }
 }
 
+/// Pop-up notification, Steam-style: square avatar, a status bar, the name on
+/// top and the message under it. No rounded corners anywhere.
 fn popup_view<'a>(app: &'a App, p: &'a Popup) -> El<'a> {
-    let close = button(label("×").size(16)).padding([0, 6]).style(flat_button).on_press(Msg::PopupClose(p.id));
-    let text_col = column![
-        row![label(p.title.as_str()).font(MONO_BOLD).wrapping(Wrapping::None).width(Length::Fill), close].align_y(Vertical::Center),
-        container(emoji_text(&p.body, TEXT_SIZE, BIO)).height(Length::Fill).clip(true),
+    const H: f32 = 76.0;
+    let pic: El = match p.avatar.as_deref().and_then(|h| app.avatars.get(h)).and_then(|h| h.clone()) {
+        Some(h) => image(h).width(H).height(H).content_fit(iced::ContentFit::Cover).into(),
+        None => container(text(p.title.chars().next().unwrap_or('?').to_uppercase().to_string()).size(30).color(t::parse_color(p.color.as_deref())))
+            .width(H)
+            .height(H)
+            .center_x(H)
+            .center_y(H)
+            .style(|_| container::Style { background: Some(rgb(0x2A, 0x2D, 0x33).into()), ..Default::default() })
+            .into(),
+    };
+    let bar_color = POPUP_GREEN;
+    let bar = container(space()).width(4).height(H).style(move |_| container::Style { background: Some(bar_color.into()), ..Default::default() });
+    let name = row![
+        text(p.title.as_str()).size(15).font(Font { weight: font::Weight::Bold, ..POPUP_FONT }).color(WHITE).wrapping(Wrapping::None),
+        text(p.context.as_str()).size(12).font(POPUP_FONT).color(POPUP_MUTED).wrapping(Wrapping::None),
     ]
-    .spacing(2);
-    let body = row![app_icon(app, 40.0), text_col].spacing(10).padding(10).height(Length::Fill);
-    mouse_area(container(body).width(Length::Fill).height(Length::Fill).style(popup_frame)).on_press(Msg::PopupClicked(p.id)).interaction(iced::mouse::Interaction::Pointer).into()
+    .spacing(6)
+    .align_y(Vertical::Center);
+    // Small square speech bubble, drawn with boxes (no emoji, no rounding).
+    let bubble = column![
+        container(space()).width(12).height(8).style(|_| container::Style { background: Some(POPUP_MUTED.into()), ..Default::default() }),
+        container(space()).width(4).height(3).style(|_| container::Style { background: Some(POPUP_MUTED.into()), ..Default::default() }),
+    ];
+    let msg = row![container(bubble).padding([3, 0]), container(emoji_text_font(&p.body, 13.0, POPUP_TEXT, POPUP_FONT)).height(36).clip(true)].spacing(6);
+    let info = column![name, msg].spacing(4).padding([10, 10]).width(Length::Fill);
+    let close = button(text("✕").size(11).color(POPUP_MUTED)).padding([4, 7]).style(|_, st| button::Style {
+        background: matches!(st, button::Status::Hovered | button::Status::Pressed).then(|| rgb(0x3A, 0x3D, 0x44).into()),
+        border: iced::Border::default(),
+        ..Default::default()
+    });
+    let card = row![pic, bar, info, container(close.on_press(Msg::PopupClose(p.id))).height(Length::Fill).align_y(Vertical::Top)].height(H);
+    mouse_area(container(card).width(Length::Fill).height(Length::Fill).style(popup_frame))
+        .on_press(Msg::PopupClicked(p.id))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
 }
+
+/// Windows UI font for pop-ups (like Steam's); other systems fall back to their sans-serif.
+const POPUP_FONT: Font = Font::with_name("Segoe UI");
+const POPUP_GREEN: Color = Color::from_rgb(0x59 as f32 / 255.0, 0xBF as f32 / 255.0, 0x40 as f32 / 255.0);
+const POPUP_MUTED: Color = Color::from_rgb(0x8F as f32 / 255.0, 0x98 as f32 / 255.0, 0xA0 as f32 / 255.0);
+const POPUP_TEXT: Color = Color::from_rgb(0xB8 as f32 / 255.0, 0xBC as f32 / 255.0, 0xBF as f32 / 255.0);
 
 fn popup_frame(_: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(rgb(0x14, 0x14, 0x14).into()),
-        border: iced::Border { color: ERROR, width: 1.0, radius: 0.0.into() },
+        background: Some(iced::Background::Gradient(
+            iced::gradient::Linear::new(0.0).add_stop(0.0, rgb(0x2B, 0x2E, 0x34)).add_stop(1.0, rgb(0x1C, 0x1E, 0x22)).into(),
+        )),
+        border: iced::Border { color: rgb(0x10, 0x10, 0x12), width: 1.0, radius: 0.0.into() },
         ..Default::default()
     }
 }
