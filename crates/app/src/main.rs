@@ -20,6 +20,12 @@ mod view;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 fn main() -> iced::Result {
+    // `--server URL` for this run, else the one chosen in Settings.
+    let args: Vec<String> = std::env::args().collect();
+    let from_args = args.iter().position(|a| a == "--server").and_then(|i| args.get(i + 1)).and_then(|u| kordus_api::Server::parse(u).ok());
+    if let Some(s) = from_args.or_else(assets::saved_server) {
+        kordus_api::set_server(s);
+    }
     let paths = assets::Paths::discover();
     let file = tracing_appender::rolling::daily(paths.logs(), "kordus-native.log");
     let (writer, _guard) = tracing_appender::non_blocking(file);
@@ -29,7 +35,7 @@ fn main() -> iced::Result {
         .with(fmt::layer().with_writer(writer).with_ansi(false))
         .with(fmt::layer().with_writer(std::io::stderr))
         .init();
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting Kordus Native");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), server = kordus_api::base_url(), "starting Kordus Native");
 
     iced::daemon(app::App::boot, app::App::update, view::view)
         .title(app::App::title)

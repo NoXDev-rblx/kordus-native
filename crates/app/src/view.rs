@@ -245,6 +245,9 @@ fn title_bar_view(app: &App) -> El<'_> {
             title = title.push(label("· Do not disturb").color(ERROR()));
         }
     }
+    if !kordus_api::server().is_official() {
+        title = title.push(label(format!("· {}", kordus_api::server().host)).color(AWAY()));
+    }
     let drag = mouse_area(container(title).padding([0, 10]).width(Length::Fill).height(Length::Fill).align_y(Vertical::Center))
         .on_press(Msg::WindowDrag)
         .on_double_click(Msg::WindowToggleMaximize);
@@ -408,7 +411,7 @@ fn login_screen<'a>(app: &'a App, l: &'a LoginState) -> El<'a> {
             col = col.push(label(format!("Sign-in failed: {e}")).color(ERROR())).push(steam_button(app));
         }
     }
-    let mut links = row![link_button("Privacy Policy", Msg::OpenUrl(format!("{BASE_URL}/privacypolicy.html")))].spacing(16);
+    let mut links = row![link_button("Privacy Policy", Msg::OpenUrl(format!("{}/privacypolicy.html", kordus_api::base_url())))].spacing(16);
     if !app.accounts.is_empty() || matches!(l.phase, LoginPhase::Scanning | LoginPhase::Starting) {
         links = links.push(link_button(if app.accounts.is_empty() { "Cancel" } else { "Back" }, Msg::CancelLogin));
     }
@@ -435,7 +438,7 @@ fn accounts_screen(app: &App) -> El<'_> {
     let col = column![
         list,
         button(label("Add account").align_x(Horizontal::Center).width(Length::Fill)).width(Length::Fill).style(dialog_button(false)).on_press(Msg::StartLoginNew),
-        container(link_button("Privacy Policy", Msg::OpenUrl(format!("{BASE_URL}/privacypolicy.html")))).width(Length::Fill).align_x(Horizontal::Center),
+        container(link_button("Privacy Policy", Msg::OpenUrl(format!("{}/privacypolicy.html", kordus_api::base_url())))).width(Length::Fill).align_x(Horizontal::Center),
     ]
     .spacing(12);
     login_frame(app, col.into())
@@ -994,7 +997,10 @@ fn message_row<'a>(app: &'a App, s: &'a Session, cm: &'a ChatMessage, prev: Opti
         let small = |l: &'static str, msg: Msg| button(label(l).size(TEXT_SIZE * 0.8)).padding([1, 6]).style(message_button).on_press(msg);
         if user_msg && cm.pending.is_none() && s.model.can_write_current() {
             let name = m.user.as_ref().map(|u| u.display_name().to_owned()).unwrap_or_default();
-            meta = meta.push(small("reply", Msg::ReplyTo(name, m.text.clone())));
+            meta = meta.push(small("reply", Msg::ReplyTo(name.clone(), m.text.clone())));
+            if sender != Some(me) {
+                meta = meta.push(small("@", Msg::Mention(name)));
+            }
         }
         meta = meta.push(small("copy", Msg::CopyText(format::split_reply(&m.text).map(|r| r.2.to_owned()).unwrap_or_else(|| m.text.clone()))));
         if s.model.can_report(m) {
@@ -1437,9 +1443,11 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session, tab: SettingsTab) -> El<'a>
                 .spacing(6)
                 .align_y(Vertical::Center),
             check(p.sfxinc, "Incoming message sounds", Msg::ToggleSfxInc),
+            section("SERVER"),
+            server_settings(app),
             section("DATA"),
             row![dbutton("Download my data", false, Some(Msg::Takeout)), dbutton("Delete my account", true, Some(Msg::AskDeleteAccount))].spacing(6),
-            link_button("Privacy Policy", Msg::OpenUrl(format!("{BASE_URL}/privacypolicy.html"))),
+            link_button("Privacy Policy", Msg::OpenUrl(format!("{}/privacypolicy.html", kordus_api::base_url()))),
             space().height(Length::Fill),
             label("Kordus Client is developed by Lyra Rebane in collaboration with Mike Klubnika.").size(11).color(MUTED()),
             label(format!("Kordus Native {} is an unofficial native desktop client for it.", env!("CARGO_PKG_VERSION"))).size(11).color(MUTED()),
@@ -1519,6 +1527,28 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session, tab: SettingsTab) -> El<'a>
     .spacing(12)
     .height(460);
     dialog_frame(app, Some("Settings"), 680.0, content.into())
+}
+
+fn server_settings<'a>(app: &'a App) -> El<'a> {
+    let cur = kordus_api::server();
+    let mut col = column![
+        label(if cur.is_official() { "Connected to kordusclient.com (the official server).".to_owned() } else { format!("Connected to a custom server: {}", cur.host) }).color(if cur.is_official() { MUTED() } else { AWAY() }),
+        row![
+            text_input("https://my-kordus.example", &app.server_input).on_input(Msg::ServerInput).on_submit(Msg::ServerApply).size(TEXT_SIZE).padding(3).font(MONO()),
+            button(label("Switch")).padding([2, 10]).style(dialog_button(false)).on_press(Msg::ServerApply),
+        ]
+        .spacing(6),
+    ]
+    .spacing(6);
+    if !cur.is_official() {
+        col = col.push(link_button("Back to kordusclient.com", Msg::ServerReset));
+    }
+    match &app.server_status {
+        Some(Ok(t)) => col = col.push(label(t.as_str()).color(MUTED())),
+        Some(Err(e)) => col = col.push(label(e.as_str()).color(ERROR())),
+        None => {}
+    }
+    col.push(label("For self-hosted copies of the Kordus server. Each server has its own accounts and sign-in; switching restarts the app.").size(11).color(MUTED())).into()
 }
 
 /// A small preview of a theme: its colors and a sample message line.

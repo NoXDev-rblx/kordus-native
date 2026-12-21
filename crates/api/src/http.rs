@@ -8,7 +8,7 @@ use reqwest::redirect::Policy;
 use tracing::debug;
 
 use crate::models::{Me, Role};
-use crate::{ApiError, Result, BASE_URL, USER_AGENT};
+use crate::{ApiError, Result, USER_AGENT};
 
 /// Build the shared client. Redirects are not followed so a redirect to `/login`
 /// can be recognised as an expired session.
@@ -60,7 +60,7 @@ impl KordusHttp {
     /// Loads `/`. A redirect (to `/login`) means the session is gone.
     pub async fn check_session(&mut self) -> Result<SessionCheck> {
         debug!("GET /");
-        let resp = self.client.get(format!("{BASE_URL}/")).headers(self.headers()?).send().await?;
+        let resp = self.client.get(format!("{}/", crate::base_url())).headers(self.headers()?).send().await?;
         let status = resp.status();
         let updated = merge_set_cookies(&self.cookie, resp.headers());
         if status.is_redirection() {
@@ -82,7 +82,7 @@ impl KordusHttp {
     /// Ends the server session (same as the Log out button).
     pub async fn logout(&self) -> Result<()> {
         debug!("GET /logout");
-        let resp = self.client.get(format!("{BASE_URL}/logout")).headers(self.headers()?).send().await?;
+        let resp = self.client.get(format!("{}/logout", crate::base_url())).headers(self.headers()?).send().await?;
         if resp.status().is_success() || resp.status().is_redirection() {
             Ok(())
         } else {
@@ -93,7 +93,7 @@ impl KordusHttp {
     /// Downloads the data takeout. Returns (suggested file name, bytes).
     pub async fn takeout(&self) -> Result<(String, Vec<u8>)> {
         debug!("GET /takeout");
-        let resp = self.client.get(format!("{BASE_URL}/takeout")).headers(self.headers()?).send().await?;
+        let resp = self.client.get(format!("{}/takeout", crate::base_url())).headers(self.headers()?).send().await?;
         if resp.status().is_redirection() {
             return Err(ApiError::SessionExpired);
         }

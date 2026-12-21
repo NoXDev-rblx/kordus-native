@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kordus_api::http::{self as khttp, KordusHttp};
-use kordus_api::{ApiError, Me, BASE_URL, USER_AGENT};
+use kordus_api::{ApiError, Me, USER_AGENT};
 use reqwest::cookie::Jar;
 use reqwest::header::{HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER};
 use reqwest::redirect::Policy;
@@ -27,7 +27,15 @@ const COMMUNITY: &str = "https://steamcommunity.com";
 const FINALIZE: &str = "https://login.steampowered.com/jwt/finalizelogin";
 
 /// Kordus's own OpenID request, copied verbatim from its login page.
-pub const KORDUS_OPENID_URL: &str = "https://steamcommunity.com/openid/login?openid.claimed_id=http://specs.openid.net/auth/2.0/identifier_select&openid.identity=http://specs.openid.net/auth/2.0/identifier_select&openid.mode=checkid_setup&openid.ns=http://specs.openid.net/auth/2.0&openid.realm=https%3A//kordusclient.com&openid.return_to=https%3A//kordusclient.com/callback";
+/// Steam's OpenID request for the Kordus server in use (realm and `/callback` on it).
+pub fn kordus_openid_url() -> String {
+    openid_url(kordus_api::base_url())
+}
+
+fn openid_url(base: &str) -> String {
+    let enc = base.replace(':', "%3A");
+    format!("https://steamcommunity.com/openid/login?openid.claimed_id=http://specs.openid.net/auth/2.0/identifier_select&openid.identity=http://specs.openid.net/auth/2.0/identifier_select&openid.mode=checkid_setup&openid.ns=http://specs.openid.net/auth/2.0&openid.realm={enc}&openid.return_to={enc}/callback")
+}
 
 #[derive(Debug, Error)]
 pub enum LoginError {
@@ -231,10 +239,10 @@ impl SteamQrLogin {
     /// Opens Kordus's OpenID request and submits Steam's confirmation form.
     /// Returns the `/callback` URL Steam redirects to.
     async fn confirm_openid(&self) -> Result<String, LoginError> {
-        let page = self.steam.get(KORDUS_OPENID_URL).send().await?;
+        let page = self.steam.get(kordus_openid_url()).send().await?;
         if let Some(loc) = redirect_target(&page) {
             // Steam may skip the confirmation page for an already-trusted realm.
-            if loc.starts_with(&format!("{BASE_URL}/callback")) {
+            if loc.starts_with(&format!("{}/callback", kordus_api::base_url())) {
                 return Ok(loc);
             }
             return Err(LoginError::OpenId(format!("unexpected redirect to {}", host_of(&loc))));
@@ -255,7 +263,7 @@ impl SteamQrLogin {
             .text("nonce", nonce);
         let resp = self.steam.post(&action).multipart(form).send().await?;
         match redirect_target(&resp) {
-            Some(loc) if loc.starts_with(&format!("{BASE_URL}/callback")) => Ok(loc),
+            Some(loc) if loc.starts_with(&format!("{}/callback", kordus_api::base_url())) => Ok(loc),
             Some(loc) => Err(LoginError::OpenId(format!("unexpected redirect to {}", host_of(&loc)))),
             None => Err(LoginError::OpenId(format!("Steam answered HTTP {} instead of redirecting", resp.status().as_u16()))),
         }
@@ -357,7 +365,9 @@ mod tests {
 
     #[test]
     fn openid_url_targets_kordus_callback() {
-        assert!(KORDUS_OPENID_URL.contains("openid.return_to=https%3A//kordusclient.com/callback"));
-        assert!(KORDUS_OPENID_URL.contains("openid.realm=https%3A//kordusclient.com"));
+        let u = openid_url("https://kordusclient.com");
+        assert!(u.contains("openid.return_to=https%3A//kordusclient.com/callback"));
+        assert!(u.ends_with("openid.realm=https%3A//kordusclient.com&openid.return_to=https%3A//kordusclient.com/callback"));
+        assert!(openid_url("http://localhost:5000").contains("openid.realm=http%3A//localhost%3A5000&"));
     }
 }

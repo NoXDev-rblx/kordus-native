@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::engineio::{self, Packet};
 use crate::models::*;
-use crate::{ApiError, BASE_URL, HOST, USER_AGENT};
+use crate::{ApiError, USER_AGENT};
 
 /// Profile fields accepted by the `update` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +82,8 @@ pub struct SocketConfig {
 impl SocketConfig {
     pub fn kordus(cookie: String) -> Self {
         Self {
-            url: format!("wss://{HOST}/socket.io/?EIO=4&transport=websocket"),
-            origin: BASE_URL.to_owned(),
+            url: format!("{}://{}/socket.io/?EIO=4&transport=websocket", if crate::server().secure { "wss" } else { "ws" }, crate::server().host),
+            origin: crate::base_url().to_owned(),
             cookie,
         }
     }

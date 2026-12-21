@@ -27,8 +27,14 @@ pub trait CredentialStore: Send + Sync {
     fn delete(&self, account: UserId) -> Result<(), VaultError>;
 }
 
+/// Sessions on a custom server are kept apart from kordusclient.com ones.
 fn key(account: UserId) -> String {
-    format!("account:{account}")
+    let s = kordus_api::server();
+    if s.is_official() {
+        format!("account:{account}")
+    } else {
+        format!("account:{}:{account}", s.host)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]

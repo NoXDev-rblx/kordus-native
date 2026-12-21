@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kordus_api::{avatar_url, BASE_URL, GAMES};
+use kordus_api::{avatar_url, GAMES};
 use tracing::{debug, warn};
 
 #[derive(Debug, Clone)]
@@ -15,15 +15,23 @@ pub struct Paths {
 
 impl Paths {
     pub fn discover() -> Self {
-        let dirs = directories::ProjectDirs::from("", "", "Kordus Native");
-        let (data, cache) = match dirs {
-            Some(d) => (d.data_local_dir().to_path_buf(), d.cache_dir().to_path_buf()),
-            None => (PathBuf::from("kordus-native-data"), PathBuf::from("kordus-native-data/cache")),
+        let (root, root_cache) = Self::roots();
+        let (data, cache) = match server_dir() {
+            Some(d) => (root.join("servers").join(&d), root_cache.join("servers").join(&d)),
+            None => (root, root_cache),
         };
         let _ = std::fs::create_dir_all(&data);
         let _ = std::fs::create_dir_all(cache.join("avatars"));
         let _ = std::fs::create_dir_all(cache.join("static"));
         Self { data, cache }
+    }
+
+    /// The data folder for kordusclient.com (and where server.txt lives).
+    pub fn roots() -> (PathBuf, PathBuf) {
+        match directories::ProjectDirs::from("", "", "Kordus Native") {
+            Some(d) => (d.data_local_dir().to_path_buf(), d.cache_dir().to_path_buf()),
+            None => (PathBuf::from("kordus-native-data"), PathBuf::from("kordus-native-data/cache")),
+        }
     }
 
     pub fn database(&self) -> PathBuf {
@@ -32,6 +40,29 @@ impl Paths {
 
     pub fn logs(&self) -> PathBuf {
         self.data.join("logs")
+    }
+}
+
+/// A folder name for a custom server's data (accounts, cache), or None for kordusclient.com.
+pub fn server_dir() -> Option<String> {
+    let s = kordus_api::server();
+    (!s.is_official()).then(|| s.host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect())
+}
+
+/// The server chosen in Settings (server.txt next to the main database), if any.
+pub fn saved_server() -> Option<kordus_api::Server> {
+    let text = std::fs::read_to_string(Paths::roots().0.join("server.txt")).ok()?;
+    kordus_api::Server::parse(text.lines().next()?).ok().filter(|s| !s.is_official())
+}
+
+pub fn save_server(s: Option<&kordus_api::Server>) -> std::io::Result<()> {
+    let p = Paths::roots().0.join("server.txt");
+    match s.filter(|s| !s.is_official()) {
+        Some(s) => std::fs::write(p, format!("{}\n", s.base_url)),
+        None => match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -66,9 +97,9 @@ async fn cached(client: &reqwest::Client, url: &str, file: &Path) -> Option<Vec<
 
 pub async fn load_static(client: reqwest::Client, paths: Paths) -> AssetBytes {
     let dir = paths.cache.join("static");
-    let (u1, f1) = (format!("{BASE_URL}/static/F25_Bank_Printer.ttf"), dir.join("F25_Bank_Printer.ttf"));
-    let (u2, f2) = (format!("{BASE_URL}/static/banner.png"), dir.join("banner.png"));
-    let (u3, f3) = (format!("{BASE_URL}/static/sits_small.png"), dir.join("sits_small.png"));
+    let (u1, f1) = (format!("{}/static/F25_Bank_Printer.ttf", kordus_api::base_url()), dir.join("F25_Bank_Printer.ttf"));
+    let (u2, f2) = (format!("{}/static/banner.png", kordus_api::base_url()), dir.join("banner.png"));
+    let (u3, f3) = (format!("{}/static/sits_small.png", kordus_api::base_url()), dir.join("sits_small.png"));
     let f4 = dir.join("logo.svg");
     let font = cached(&client, &u1, &f1);
     let banner = cached(&client, &u2, &f2);
@@ -77,7 +108,7 @@ pub async fn load_static(client: reqwest::Client, paths: Paths) -> AssetBytes {
     let (bank_font, banner, steam_button, logo_svg) = tokio::join!(font, banner, steam, logo);
     let mut game_icons = Vec::new();
     for (id, _, slug) in GAMES {
-        if let Some(b) = cached(&client, &format!("{BASE_URL}/static/icons/{slug}.png"), &dir.join(format!("{slug}.png"))).await {
+        if let Some(b) = cached(&client, &format!("{}/static/icons/{slug}.png", kordus_api::base_url()), &dir.join(format!("{slug}.png"))).await {
             game_icons.push((id, b));
         }
     }
@@ -89,7 +120,7 @@ async fn logo(client: &reqwest::Client, file: &Path) -> Option<Vec<u8>> {
     if let Ok(b) = tokio::fs::read(file).await {
         return Some(b);
     }
-    let html = client.get(format!("{BASE_URL}/login")).send().await.ok()?.text().await.ok()?;
+    let html = client.get(format!("{}/login", kordus_api::base_url())).send().await.ok()?.text().await.ok()?;
     let svg = extract_logo(&html)?;
     let _ = tokio::fs::write(file, &svg).await;
     Some(svg)

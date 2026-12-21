@@ -43,6 +43,9 @@ const AWAY_AFTER: Duration = Duration::from_secs(15 * 60);
 const HIDDEN_PENALTY: Duration = Duration::from_secs(10 * 60);
 
 pub struct App {
+    /// Settings > Server: the address being typed, and the last check's result.
+    pub server_input: String,
+    pub server_status: Option<Result<String, String>>,
     pub store: Arc<Mutex<Store>>,
     pub vault: Arc<dyn CredentialStore>,
     pub http: reqwest::Client,
@@ -300,6 +303,10 @@ pub enum Msg {
     DismissToast,
     // round 4
     SettingsTab(SettingsTab),
+    ServerInput(String),
+    ServerApply,
+    ServerChecked(kordus_api::Server, Result<(), String>),
+    ServerReset,
     SetTheme(usize),
     SetScale(f32),
     ToggleClock24(bool),
@@ -318,6 +325,7 @@ pub enum Msg {
     PresenceDetected(Option<String>),
     ReplyTo(String, String),
     CancelReply,
+    Mention(String),
     CopyText(String),
     ToggleSearch,
     SearchInput(String),
@@ -397,6 +405,8 @@ impl App {
             shift: false,
             avatars: HashMap::new(),
             toast: None,
+            server_input: if kordus_api::server().is_official() { String::new() } else { kordus_api::base_url().to_owned() },
+            server_status: None,
             sound: player,
             embeds: HashMap::new(),
             tray,
@@ -836,6 +846,42 @@ impl App {
         self.stop_session();
         let wait = Task::perform(tokio::time::sleep(Duration::from_millis(400)), |_| Msg::Noop);
         save.chain(wait).chain(iced::exit())
+    }
+
+    /// Saves the server choice and starts a fresh copy of the app on it.
+    fn switch_server(&mut self, srv: Option<kordus_api::Server>) -> Task<Msg> {
+        if let Err(e) = crate::assets::save_server(srv.as_ref()) {
+            self.server_status = Some(Err(format!("could not save the setting: {e}")));
+            return Task::none();
+        }
+        let exe = std::env::current_exe();
+        let args: Vec<String> = {
+            let all: Vec<String> = std::env::args().skip(1).collect();
+            let mut out = Vec::new();
+            let mut skip = false;
+            for a in all {
+                if skip {
+                    skip = false;
+                } else if a == "--server" {
+                    skip = true;
+                } else if a != "--hidden" {
+                    out.push(a);
+                }
+            }
+            out
+        };
+        let quit = self.quit();
+        let restart = Task::perform(
+            async move {
+                // Start the new copy once this one has let go of the tray and database.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Ok(exe) = exe {
+                    let _ = std::process::Command::new(exe).args(args).spawn();
+                }
+            },
+            |_| Msg::Noop,
+        );
+        restart.chain(quit)
     }
 
     /// Puts your own bio back (without the status lines).
@@ -1719,6 +1765,35 @@ impl App {
                 let _ = id;
                 self.quit()
             }
+            Msg::ServerInput(t) => {
+                self.server_input = t;
+                self.server_status = None;
+                Task::none()
+            }
+            Msg::ServerApply => match kordus_api::Server::parse(&self.server_input) {
+                Err(e) => {
+                    self.server_status = Some(Err(e));
+                    Task::none()
+                }
+                Ok(srv) if srv == *kordus_api::server() => {
+                    self.server_status = Some(Ok("You're already on this server.".into()));
+                    Task::none()
+                }
+                Ok(srv) => {
+                    self.server_status = Some(Ok(format!("Checking {}…", srv.host)));
+                    let client = self.http.clone();
+                    let s2 = srv.clone();
+                    Task::perform(probe_server(client, s2), move |r| Msg::ServerChecked(srv.clone(), r))
+                }
+            },
+            Msg::ServerChecked(srv, r) => match r {
+                Err(e) => {
+                    self.server_status = Some(Err(e));
+                    Task::none()
+                }
+                Ok(()) => self.switch_server(Some(srv)),
+            },
+            Msg::ServerReset => self.switch_server(None),
             Msg::SettingsTab(t) => {
                 if let Screen::Chat(s) = &mut self.screen {
                     s.dialog = Some(Dialog::Settings(t));
@@ -2084,6 +2159,15 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            Msg::Mention(name) => {
+                if let Screen::Chat(s) = &mut self.screen {
+                    let cur = s.composer.text();
+                    let sep = if cur.trim_end_matches('\n').is_empty() || cur.ends_with(' ') || cur.ends_with('\n') { "" } else { " " };
+                    s.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                    s.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(format!("{sep}@{name} ")))));
+                }
+                iced::widget::operation::focus(crate::view::COMPOSER_ID)
             }
             Msg::InsertEmoji(e) => {
                 if let Screen::Chat(s) = &mut self.screen {
@@ -2506,6 +2590,19 @@ impl App {
 
 /// Short quote of a message for a reply: its text without an earlier reply
 /// line, at most 40 characters.
+/// Checks that an address runs a Socket.IO server like Kordus's (and is reachable).
+async fn probe_server(client: reqwest::Client, s: kordus_api::Server) -> Result<(), String> {
+    let url = format!("{}/socket.io/?EIO=4&transport=polling", s.base_url);
+    let resp = client.get(&url).timeout(Duration::from_secs(10)).send().await.map_err(|e| format!("could not reach {}: {}", s.host, e.without_url()))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if status.is_success() && body.starts_with('0') && body.contains("\"sid\"") {
+        Ok(())
+    } else {
+        Err(format!("{} doesn't look like a Kordus server (HTTP {})", s.host, status.as_u16()))
+    }
+}
+
 /// Custom status text without a typed "Playing:" prefix.
 pub fn custom_status(t: &str) -> String {
     let t = t.trim();

@@ -8,11 +8,15 @@ edition.workspace = true
 name = "kordus-cli"
 path = "src/main.rs"
 
+[[bin]]
+name = "kordusbot"
+path = "src/bot.rs"
+
 [dependencies]
 kordus-api.workspace = true
 kordus-auth.workspace = true
 kordus-storage.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "signal"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

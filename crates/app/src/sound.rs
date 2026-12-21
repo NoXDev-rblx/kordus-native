@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
-use kordus_api::BASE_URL;
 use rand::Rng;
 use tracing::{debug, warn};
 
@@ -111,7 +110,7 @@ impl Player {
                 let path = cache.join(file);
                 let bytes = match tokio::fs::read(&path).await {
                     Ok(b) if !b.is_empty() => b,
-                    _ => match kordus_api::http::fetch_bytes(&client, &format!("{BASE_URL}/static/audio/{file}")).await {
+                    _ => match kordus_api::http::fetch_bytes(&client, &format!("{}/static/audio/{file}", kordus_api::base_url())).await {
                         Ok(b) => {
                             let _ = tokio::fs::write(&path, &b).await;
                             b
