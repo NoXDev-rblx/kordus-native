@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/auth", "crates/storage", "crates/app", "crates/cli"]
+members = ["crates/api", "crates/auth", "crates/storage", "crates/core", "crates/app", "crates/cli"]
 
 [workspace.package]
 version = "0.5.1"
@@ -12,6 +12,7 @@ rust-version = "1.85"
 kordus-api = { path = "crates/api" }
 kordus-auth = { path = "crates/auth" }
 kordus-storage = { path = "crates/storage" }
+kordus-core = { path = "crates/core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "json", "gzip", "multipart"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

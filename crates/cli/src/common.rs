@@ -46,7 +46,7 @@ pub fn store() -> Res<Store> {
 pub fn pick_account(store: &Store, want: Option<&str>) -> Res<AccountRecord> {
     let accounts = store.accounts().map_err(|e| e.to_string())?;
     if accounts.is_empty() {
-        return Err("no accounts yet: run `kordus-cli login`".into());
+        return Err("no accounts yet: run `kordus login`".into());
     }
     let found = match want {
         Some(w) => accounts.iter().find(|a| a.id.to_string() == w || a.name.eq_ignore_ascii_case(w)),
@@ -60,23 +60,28 @@ pub fn pick_account(store: &Store, want: Option<&str>) -> Res<AccountRecord> {
 
 /// Loads the account's cookie and checks it with the server (saving a rotated cookie).
 pub async fn session(want: Option<&str>) -> Res<(AccountRecord, Secret)> {
+    session_me(want).await.map(|(a, s, _)| (a, s))
+}
+
+/// Like [`session`], also returning who the server says we are.
+pub async fn session_me(want: Option<&str>) -> Res<(AccountRecord, Secret, kordus_api::Me)> {
     let st = store()?;
     let acc = pick_account(&st, want)?;
     let vault = KeyringStore;
-    let cookie = vault.load(acc.id).map_err(|e| format!("no saved session for {} ({e}); run `kordus-cli login`", acc.name))?;
+    let cookie = vault.load(acc.id).map_err(|e| format!("no saved session for {} ({e}); run `kordus login`", acc.name))?;
     let mut http = KordusHttp::new(kordus_api::http::client(), cookie.expose().to_owned());
     match http.check_session().await {
         Ok(check) => {
             if let Some(updated) = check.updated_cookie {
                 let s = Secret::new(updated);
                 let _ = vault.save(acc.id, &s);
-                return Ok((acc, s));
+                return Ok((acc, s, check.me));
             }
-            Ok((acc, cookie))
+            Ok((acc, cookie, check.me))
         }
         Err(kordus_api::ApiError::SessionExpired) => {
             let _ = st.set_session_valid(acc.id, false);
-            Err(format!("the session for {} has expired; run `kordus-cli login`", acc.name))
+            Err(format!("the session for {} has expired; run `kordus login`", acc.name))
         }
         Err(e) => Err(format!("could not reach {}: {e}", kordus_api::server().host)),
     }

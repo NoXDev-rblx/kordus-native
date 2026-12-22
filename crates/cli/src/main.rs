@@ -1,4 +1,5 @@
-//! kordus-cli: a terminal client for scripts and bots.
+//! kordus: Kordus in the terminal. With no subcommand it opens the chat
+//! client; the subcommands are for scripts and bots.
 //!
 //! It shares accounts with the desktop app (same database and OS keyring
 //! entries), signs in the same way (Steam QR code, shown in the terminal),
@@ -11,6 +12,7 @@
 use std::time::{Duration, Instant};
 
 mod common;
+mod tui;
 use common::*;
 
 use clap::{Parser, Subcommand};
@@ -22,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncBufReadExt;
 
 #[derive(Parser)]
-#[command(name = "kordus-cli", version, about = "Kordus Client from the terminal, for scripts and bots")]
+#[command(name = "kordus", version, about = "Kordus Client in the terminal. Run without a subcommand to chat; subcommands are for scripts and bots")]
 struct Cli {
     /// Account to use (id or name). Default: the desktop app's active account.
     #[arg(long, global = true)]
@@ -30,8 +32,14 @@ struct Cli {
     /// Kordus server (default: kordusclient.com, or the one chosen in the desktop app).
     #[arg(long, global = true)]
     server: Option<String>,
+    /// Chat client: room to open first.
+    #[arg(long, short)]
+    room: Option<String>,
+    /// Chat client: no terminal bell when someone pings you.
+    #[arg(long)]
+    no_bell: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -297,7 +305,10 @@ async fn run_bot_command(c: &mut Conn, current: &mut Option<RoomId>, cmd: &Value
 async fn run(cli: Cli) -> Res<()> {
     choose_server(cli.server.as_deref())?;
     let want = cli.account.as_deref();
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        return tui::run(want, tui::Options { bell: !cli.no_bell, room: cli.room }).await;
+    };
+    match cmd {
         Cmd::Login => login().await,
         Cmd::Accounts => {
             let st = store()?;

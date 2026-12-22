@@ -1,0 +1,10 @@
+[package]
+name = "kordus-core"
+description = "Chat state and message formatting shared by Kordus Native's clients"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kordus-api.workspace = true
+kordus-storage.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

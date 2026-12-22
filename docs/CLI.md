@@ -1,4 +1,42 @@
-# kordus-cli
+# kordus: Kordus in the terminal
+
+`kordus` is a full chat client for the terminal, plus a few subcommands for
+scripts and bots. It shares accounts with the desktop app.
+
+## Install (Linux)
+
+```sh
+install -m 755 kordus-linux-x86_64 ~/.local/bin/kordus   # any distro, statically linked
+kordus login      # shows a QR code; scan it in the Steam app (Steam Guard > scan)
+kordus            # open the chat
+```
+
+The session is kept in your desktop keyring (GNOME Keyring, KWallet or another
+Secret Service), never in a file. On a server without a keyring, use the
+Windows or desktop build to run bots instead.
+
+## The chat client
+
+`kordus` (or `kordus -r "factory floor"` to open a room first).
+
+| Key | |
+|---|---|
+| Enter | send |
+| Tab / Shift+Tab, Ctrl+N / Ctrl+P, Alt+↑/↓ | next / previous room |
+| `@na` + Tab | complete a name |
+| ↑ / ↓ in an empty line | your earlier messages |
+| PgUp / PgDn, mouse wheel | scroll; Esc jumps back down |
+| Ctrl+A / Ctrl+E, Ctrl+U, Ctrl+W | start / end of line, delete to start, delete word |
+| Ctrl+L | hide or show the people list |
+| Ctrl+C | quit |
+
+Commands: `/join room`, `/reply name` (quotes their last message, like the
+desktop app's reply), `/keys`, `/quit`. Anything else starting with `/`
+(`/help`, `/me`, `/shoot`, `/tower`…) goes to the server as usual.
+A ping rings the terminal bell (`--no-bell` to turn it off). Colors, bold,
+italic and underline follow the site's formatting.
+
+# kordus
 
 A terminal client for scripts and bots. It uses the same protocol, sign-in and
 saved accounts as the desktop app (same SQLite account list, same OS keyring
@@ -8,12 +46,12 @@ entries). The session cookie is never printed or written outside the keyring.
 
 | Command | What it does |
 |---|---|
-| `kordus-cli login` | Steam QR sign-in in the terminal; saves the account (also visible in the desktop app) |
-| `kordus-cli accounts` / `use <name>` / `logout` | Manage accounts; `--account <name or id>` works on every command |
-| `kordus-cli rooms [--json]` | List rooms |
-| `kordus-cli send -r hall hello there` | Send one message, wait for the server's confirmation, print it as JSON |
-| `kordus-cli listen [-r hall] [--history]` | Print events as JSON lines until stopped |
-| `kordus-cli bot [-r hall] [--min-interval 1500]` | Events as JSON lines on stdout, commands as JSON lines on stdin |
+| `kordus login` | Steam QR sign-in in the terminal; saves the account (also visible in the desktop app) |
+| `kordus accounts` / `use <name>` / `logout` | Manage accounts; `--account <name or id>` works on every command |
+| `kordus rooms [--json]` | List rooms |
+| `kordus send -r hall hello there` | Send one message, wait for the server's confirmation, print it as JSON |
+| `kordus listen [-r hall] [--history]` | Print events as JSON lines until stopped |
+| `kordus bot [-r hall] [--min-interval 1500]` | Events as JSON lines on stdout, commands as JSON lines on stdin |
 
 ## Events (stdout, one JSON object per line)
 

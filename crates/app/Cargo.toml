@@ -12,6 +12,7 @@ path = "src/main.rs"
 kordus-api.workspace = true
 kordus-auth.workspace = true
 kordus-storage.workspace = true
+kordus-core.workspace = true
 iced = { version = "0.14", features = ["tokio", "image", "svg", "qr_code"] }
 tokio = { workspace = true, features = ["fs"] }
 reqwest.workspace = true
