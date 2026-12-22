@@ -31,24 +31,49 @@ pub fn main(custom_titlebar: bool) -> Settings {
         size: Size::new(1280.0, 860.0),
         min_size: Some(Size::new(900.0, 560.0)),
         position: Position::Centered,
-        decorations: !custom_titlebar,
+        // macOS keeps its own window frame and traffic lights; the Kordus
+        // title bar is drawn underneath them in a transparent title bar.
+        decorations: cfg!(target_os = "macos") || !custom_titlebar,
+        transparent: cfg!(target_os = "macos"),
         icon: crate::tray::window_icon(),
         exit_on_close_request: false,
         #[cfg(windows)]
         platform_specific: window::settings::PlatformSpecific { undecorated_shadow: true, corner_preference: window::settings::platform::CornerPreference::DoNotRound, ..Default::default() },
+        #[cfg(target_os = "macos")]
+        platform_specific: window::settings::PlatformSpecific { title_hidden: custom_titlebar, titlebar_transparent: custom_titlebar, fullsize_content_view: custom_titlebar },
         ..Default::default()
     }
 }
 
+/// Where pop-ups stack: 0 the system's usual corner (bottom right on
+/// Windows, top right on macOS), 1 top right, 2 bottom right, 3 top left,
+/// 4 bottom left.
+static CORNER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_popup_corner(c: u8) {
+    CORNER.store(c.min(4), std::sync::atomic::Ordering::Relaxed);
+}
+
 fn corner(slot: usize, monitor: Size) -> Point {
+    let c = match CORNER.load(std::sync::atomic::Ordering::Relaxed) {
+        0 if cfg!(target_os = "macos") => 1,
+        0 => 2,
+        c => c,
+    };
+    let right = matches!(c, 1 | 2);
+    let top = matches!(c, 1 | 3);
+    let step = slot as f32 * (POPUP.height + 8.0);
+    // Top: below the macOS menu bar; bottom: above the Windows taskbar.
+    let top_gap = if cfg!(target_os = "macos") { 32.0 } else { MARGIN };
+    let bottom_gap = if cfg!(target_os = "macos") { MARGIN + 70.0 } else { TASKBAR + MARGIN };
     Point::new(
-        monitor.width - POPUP.width - MARGIN,
-        monitor.height - TASKBAR - MARGIN - (slot as f32 + 1.0) * (POPUP.height + 8.0),
+        if right { monitor.width - POPUP.width - MARGIN } else { MARGIN },
+        if top { top_gap + step } else { monitor.height - bottom_gap - POPUP.height - step },
     )
 }
 
-/// Pop-up window for stack position `slot` (0 = lowest). Created hidden and
-/// then shown without taking focus (see [`show_without_focus`]).
+/// Pop-up window for stack position `slot` (0 = nearest the corner).
+/// Created hidden and then shown without taking focus (see [`show_without_focus`]).
 pub fn popup(slot: usize) -> Settings {
     const POS: [fn(Size, Size) -> Point; MAX_POPUPS] = [|_, m| corner(0, m), |_, m| corner(1, m), |_, m| corner(2, m)];
     Settings {
@@ -118,7 +143,56 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
-pub fn set_autostart(_enabled: bool, _minimized: bool) -> Result<(), String> {
-    Err("only available on Windows".into())
+/// Starts Kordus at login with a LaunchAgent in ~/Library/LaunchAgents.
+/// `minimized` adds `--hidden`, which starts in the menu bar.
+#[cfg(target_os = "macos")]
+pub fn set_autostart(enabled: bool, minimized: bool) -> Result<(), String> {
+    let home = std::env::var_os("HOME").ok_or("no home folder")?;
+    let dir = std::path::Path::new(&home).join("Library/LaunchAgents");
+    let file = dir.join("com.kordus.native.plist");
+    if !enabled {
+        match std::fs::remove_file(&file) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut args = format!("<string>{}</string>", esc(&exe.to_string_lossy()));
+    if minimized {
+        args.push_str("<string>--hidden</string>");
+    }
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.kordus.native</string>
+  <key>ProgramArguments</key><array>{args}</array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+"#
+    );
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(&file, plist).map_err(|e| e.to_string())
 }
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn set_autostart(_enabled: bool, _minimized: bool) -> Result<(), String> {
+    Err("only available on Windows and macOS".into())
+}
+
+/// macOS: show or hide the Dock icon (hidden: Kordus lives in the menu bar).
+#[cfg(target_os = "macos")]
+pub fn set_dock_visible(visible: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let policy = if visible { NSApplicationActivationPolicy::Regular } else { NSApplicationActivationPolicy::Accessory };
+    app.setActivationPolicy(policy);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_dock_visible(_visible: bool) {}

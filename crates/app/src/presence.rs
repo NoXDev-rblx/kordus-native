@@ -132,6 +132,40 @@ const KNOWN_APPS: &[(&str, &str)] = &[
     ("osu!", "osu!"),
 ];
 
+/// Known macOS apps by bundle name (lowercase, without `.app`; a prefix is enough).
+const MAC_APPS: &[(&str, &str)] = &[
+    ("godot", "Godot Engine"),
+    ("visual studio code", "Visual Studio Code"),
+    ("xcode", "Xcode"),
+    ("rider", "JetBrains Rider"),
+    ("intellij idea", "IntelliJ IDEA"),
+    ("pycharm", "PyCharm"),
+    ("clion", "CLion"),
+    ("blender", "Blender"),
+    ("unity", "Unity"),
+    ("unrealeditor", "Unreal Editor"),
+    ("adobe photoshop", "Photoshop"),
+    ("krita", "Krita"),
+    ("aseprite", "Aseprite"),
+    ("fl studio", "FL Studio"),
+    ("logic pro", "Logic Pro"),
+    ("final cut pro", "Final Cut Pro"),
+    ("obs", "OBS Studio"),
+    ("davinci resolve", "DaVinci Resolve"),
+    ("minecraft", "Minecraft"),
+    ("roblox", "Roblox"),
+    ("league of legends", "League of Legends"),
+    ("osu!", "osu!"),
+];
+
+/// The app bundle a macOS executable belongs to: "Godot" for
+/// "/Applications/Godot.app/Contents/MacOS/Godot".
+fn mac_bundle(path: &str) -> Option<&str> {
+    let i = path.find(".app/Contents/MacOS/")?;
+    let start = path[..i].rfind('/').map_or(0, |j| j + 1);
+    Some(&path[start..i])
+}
+
 /// Picks what to show from the running programs: a Steam game first (its
 /// folder under `steamapps\common`), then a known app.
 pub fn pick_app(processes: &[(String, String)]) -> Option<String> {
@@ -146,6 +180,14 @@ pub fn pick_app(processes: &[(String, String)]) -> Option<String> {
         }
     }
     for (exe_path, _) in processes {
+        // macOS: go by the app bundle, ".../Visual Studio Code.app/Contents/MacOS/Electron".
+        if let Some(bundle) = mac_bundle(exe_path) {
+            let b = bundle.to_lowercase();
+            if let Some((_, name)) = MAC_APPS.iter().find(|(k, _)| b == *k || b.starts_with(k)) {
+                return Some((*name).to_owned());
+            }
+            continue;
+        }
         let file = exe_path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
         let stem = file.strip_suffix(".exe").unwrap_or(&file);
         if let Some((_, name)) = KNOWN_APPS.iter().find(|(k, _)| *k == stem || (k.len() >= 5 && stem.starts_with(k))) {
@@ -200,15 +242,36 @@ pub fn windows_list() -> Vec<(String, String)> {
     out
 }
 
-#[cfg(not(windows))]
+/// macOS: the running programs' executable paths (from `ps`; no window
+/// titles, which would need the Screen Recording permission).
+#[cfg(target_os = "macos")]
+pub fn windows_list() -> Vec<(String, String)> {
+    let Ok(out) = std::process::Command::new("/bin/ps").args(["-axo", "comm="]).output() else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| (l.trim().to_owned(), String::new())).filter(|(p, _)| p.starts_with('/')).collect()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn windows_list() -> Vec<(String, String)> {
     Vec::new()
 }
 
 /// The song Spotify is playing (its window title is "Artist - Song" while
 /// playing and just "Spotify…" when paused).
+#[cfg(not(target_os = "macos"))]
 pub fn spotify(windows: &[(String, String)]) -> Option<String> {
     windows.iter().filter(|(p, _)| p.to_lowercase().ends_with("spotify.exe")).find_map(|(_, t)| spotify_title(t))
+}
+
+/// macOS: asks Spotify itself, only while it is running. The first time,
+/// macOS asks whether Kordus may control Spotify.
+#[cfg(target_os = "macos")]
+pub fn spotify(processes: &[(String, String)]) -> Option<String> {
+    if !processes.iter().any(|(p, _)| p.contains("/Spotify.app/")) {
+        return None;
+    }
+    let script = r#"tell application "Spotify" to if player state is playing then return (artist of current track) & " - " & (name of current track)"#;
+    let out = std::process::Command::new("/usr/bin/osascript").args(["-e", script]).output().ok()?;
+    spotify_title(String::from_utf8_lossy(&out.stdout).trim())
 }
 
 #[cfg(test)]
@@ -224,6 +287,18 @@ mod tests {
         assert_eq!(compose(None, None, "x", 400), "x");
         assert_eq!(compose(Some("a"), None, "", 400), "Playing: a");
         assert_eq!(strip_header("Playing: a"), "");
+    }
+
+    #[test]
+    fn mac_apps_by_bundle() {
+        let ps = |p: &str| vec![(p.to_owned(), String::new())];
+        assert_eq!(pick_app(&ps("/Applications/Visual Studio Code.app/Contents/MacOS/Electron")).as_deref(), Some("Visual Studio Code"));
+        assert_eq!(pick_app(&ps("/Applications/Godot.app/Contents/MacOS/Godot")).as_deref(), Some("Godot Engine"));
+        assert_eq!(pick_app(&ps("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")), None);
+        assert_eq!(
+            pick_app(&ps("/Users/a/Library/Application Support/Steam/steamapps/common/Buckshot Roulette/Buckshot Roulette.app/Contents/MacOS/Buckshot Roulette")).as_deref(),
+            Some("Buckshot Roulette")
+        );
     }
 
     #[test]

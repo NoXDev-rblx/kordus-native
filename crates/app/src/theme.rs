@@ -282,18 +282,162 @@ pub const AUBERGINE: Palette = Palette {
 pub const THEMES: [Palette; 5] = [KORDUS, TERMINAL, IRC, BLURPLE, AUBERGINE];
 
 static CURRENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TWEAKS: std::sync::RwLock<Tweaks> = std::sync::RwLock::new(Tweaks::NONE);
+static LIVE: std::sync::RwLock<Palette> = std::sync::RwLock::new(KORDUS);
+
+/// The user's changes on top of a theme (Settings > Appearance > Customize).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tweaks {
+    pub accent: Option<Color>,
+    pub background: Option<Color>,
+    pub text: Option<Color>,
+    /// 0 theme default, 1 square, 2 rounded, 3 round.
+    pub corners: u8,
+    pub text_size: f32,
+    /// 0 compact, 1 normal, 2 roomy.
+    pub density: u8,
+    /// 0 theme default, 1 sans-serif, 2 monospace.
+    pub font: u8,
+    /// 0.6–1.0; below 1 the window shows what is behind it (macOS).
+    pub opacity: f32,
+    pub avatars: bool,
+}
+
+impl Tweaks {
+    pub const NONE: Tweaks =
+        Tweaks { accent: None, background: None, text: None, corners: 0, text_size: 13.0, density: 1, font: 0, opacity: 1.0, avatars: true };
+
+    pub fn from_look(l: &kordus_storage::Look) -> Self {
+        Tweaks {
+            accent: l.accent.as_deref().and_then(parse_hex),
+            background: l.background.as_deref().and_then(parse_hex),
+            text: l.text.as_deref().and_then(parse_hex),
+            corners: l.corners.min(3),
+            text_size: l.text_size.clamp(10.0, 20.0),
+            density: l.density.min(2),
+            font: l.font.min(2),
+            opacity: if cfg!(target_os = "macos") { (l.opacity.clamp(60, 100) as f32) / 100.0 } else { 1.0 },
+            avatars: l.avatars,
+        }
+    }
+}
+
+/// `#rrggbb` or `rrggbb` to a color.
+pub fn parse_hex(s: &str) -> Option<Color> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+fn lum(c: Color) -> f32 {
+    0.299 * c.r + 0.587 * c.g + 0.114 * c.b
+}
+
+/// A theme with the user's tweaks applied.
+pub fn build(base: Palette, t: &Tweaks) -> Palette {
+    let mut p = base;
+    if let Some(bg) = t.background {
+        let light = lum(bg) > 0.5;
+        let darker = |k: f32| mix(bg, if light { rgb(0x80, 0x80, 0x80) } else { rgb(0, 0, 0) }, k);
+        let lighter = |k: f32| mix(bg, if light { rgb(255, 255, 255) } else { rgb(0x60, 0x60, 0x60) }, k);
+        p.bg = bg;
+        p.page = darker(0.45);
+        p.panel = darker(0.25);
+        p.side_top = lighter(0.12);
+        p.side_bottom = darker(0.15);
+        p.title_top = lighter(0.2);
+        p.title_bottom = bg;
+        p.hover_row = lighter(0.18);
+        p.hover_bg = lighter(0.3);
+        p.light = light;
+        if t.text.is_none() && light != base.light {
+            let fg = if light { rgb(0x1d, 0x1c, 0x1d) } else { rgb(0xdc, 0xdc, 0xdc) };
+            p.fg = fg;
+            p.strong = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
+            p.side_fg = fg;
+            p.hover_fg = fg;
+            p.muted = mix(fg, bg, 0.45);
+            p.border = mix(fg, bg, 0.7);
+        }
+    }
+    if let Some(fg) = t.text {
+        p.fg = fg;
+        p.side_fg = fg;
+        p.hover_fg = fg;
+        p.strong = mix(fg, if p.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) }, 0.5);
+        p.muted = mix(fg, p.bg, 0.45);
+        p.border = mix(fg, p.bg, 0.7);
+    }
+    if let Some(a) = t.accent {
+        p.active = a;
+        p.link = a;
+        p.unread = a;
+        p.hbord = a;
+        p.selected = Some(mix(a, p.bg, 0.55));
+    }
+    match t.corners {
+        1 => p.radius = 0.0,
+        2 => p.radius = 6.0,
+        3 => p.radius = 12.0,
+        _ => {}
+    }
+    match t.font {
+        1 => p.sans = true,
+        2 => p.sans = false,
+        _ => {}
+    }
+    if t.opacity < 1.0 {
+        for c in [&mut p.page, &mut p.bg, &mut p.panel, &mut p.side_top, &mut p.side_bottom, &mut p.title_top, &mut p.title_bottom] {
+            c.a *= t.opacity;
+        }
+    }
+    p
+}
+
+fn rebuild() {
+    let t = *TWEAKS.read().unwrap();
+    *LIVE.write().unwrap() = build(THEMES[current()], &t);
+}
 
 pub fn set_theme(i: usize) {
     CURRENT.store(i.min(THEMES.len() - 1), std::sync::atomic::Ordering::Relaxed);
+    rebuild();
+}
+
+pub fn set_tweaks(t: Tweaks) {
+    *TWEAKS.write().unwrap() = t;
+    rebuild();
+}
+
+pub fn tweaks() -> Tweaks {
+    *TWEAKS.read().unwrap()
 }
 
 pub fn current() -> usize {
     CURRENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The active palette.
-pub fn pal() -> &'static Palette {
-    &THEMES[current()]
+/// The active palette: the chosen theme with the user's tweaks.
+pub fn pal() -> Palette {
+    *LIVE.read().unwrap()
+}
+
+/// Message text size.
+#[allow(non_snake_case)]
+pub fn TEXT_SIZE() -> f32 {
+    tweaks().text_size
+}
+
+/// Space between messages.
+pub fn message_spacing() -> f32 {
+    [0.0, 2.0, 8.0][tweaks().density.min(2) as usize]
 }
 
 macro_rules! colors {
@@ -330,7 +474,6 @@ pub fn name_color(c: Color) -> Color {
     }
 }
 
-pub const TEXT_SIZE: f32 = 13.0;
 pub const SIDE_WIDTH: f32 = 256.0; // 16rem
 pub const COMPOSER_HEIGHT: f32 = 144.0; // 9rem
 pub const GAP: f32 = 16.0;
@@ -350,7 +493,11 @@ pub fn MONO_BOLD() -> Font {
     Font { weight: iced::font::Weight::Bold, ..MONO() }
 }
 
-/// Segoe UI on Windows; other systems fall back to their sans-serif.
+/// The system UI font: Segoe UI on Windows, Helvetica Neue on macOS; other
+/// systems fall back to their sans-serif.
+#[cfg(target_os = "macos")]
+pub const SANS: Font = Font::with_name("Helvetica Neue");
+#[cfg(not(target_os = "macos"))]
 pub const SANS: Font = Font::with_name("Segoe UI");
 pub const FIXED: Font = Font::MONOSPACE;
 

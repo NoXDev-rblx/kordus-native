@@ -1,6 +1,6 @@
 //! Notification-area (tray) icon. Closing the window hides it here and the
 //! app keeps its connection, so messages, sounds and notifications still
-//! arrive. Windows only; elsewhere closing the window quits as before.
+//! arrive. Windows and macOS (menu bar); elsewhere closing the window quits.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -46,7 +46,7 @@ pub fn subscription() -> Subscription<TrayAction> {
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod imp {
     use std::cell::RefCell;
 
@@ -127,6 +127,10 @@ mod imp {
         });
     }
 
+    pub fn remove() {
+        TRAY.with(|t| *t.borrow_mut() = None);
+    }
+
     pub fn set_tooltip(text: &str) {
         TRAY.with(|t| {
             if let Some(h) = &*t.borrow() {
@@ -136,13 +140,14 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     pub fn install(_dnd: bool) -> bool {
         false
     }
     pub fn set_dnd(_dnd: bool) {}
     pub fn set_tooltip(_text: &str) {}
+    pub fn remove() {}
 }
 
 /// Creates the tray icon (once). Returns whether a tray is available.
@@ -156,4 +161,9 @@ pub fn set_dnd(dnd: bool) {
 
 pub fn set_tooltip(text: &str) {
     imp::set_tooltip(text)
+}
+
+/// Takes the tray / menu bar icon away (Settings: tray icon off).
+pub fn remove() {
+    imp::remove()
 }

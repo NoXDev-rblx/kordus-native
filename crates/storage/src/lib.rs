@@ -101,6 +101,58 @@ pub struct Preferences {
     pub bio_clock: bool,
     /// Per account: the bio as you wrote it, without the status lines.
     pub base_bio: Option<String>,
+    /// Look and feel on top of the chosen theme.
+    pub look: Look,
+}
+
+/// Customization on top of a theme. Colors are `#rrggbb`; `None` keeps the
+/// theme's own color.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub accent: Option<String>,
+    pub background: Option<String>,
+    pub text: Option<String>,
+    /// 0 theme default, 1 square, 2 rounded, 3 round.
+    pub corners: u8,
+    /// Message text size in points (10–20).
+    pub text_size: f32,
+    /// 0 compact, 1 normal, 2 roomy.
+    pub density: u8,
+    /// 0 theme default, 1 sans-serif, 2 monospace.
+    pub font: u8,
+    /// Window opacity in percent, 60–100 (macOS).
+    pub opacity: u8,
+    /// Pop-up corner: 0 the system's usual one, 1 top right, 2 bottom right, 3 top left, 4 bottom left.
+    pub popup_corner: u8,
+    /// Seconds a pop-up stays up (3–30).
+    pub popup_seconds: u8,
+    /// Tray / menu bar icon (off: closing the window quits).
+    pub tray_icon: bool,
+    /// macOS: show Kordus in the Dock (off: menu bar only).
+    pub show_dock: bool,
+    /// Show avatars next to messages in grouped layouts.
+    pub avatars: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            accent: None,
+            background: None,
+            text: None,
+            corners: 0,
+            text_size: 13.0,
+            density: 1,
+            font: 0,
+            opacity: 100,
+            popup_corner: 0,
+            popup_seconds: 7,
+            tray_icon: true,
+            show_dock: true,
+            avatars: true,
+        }
+    }
 }
 
 impl Default for Preferences {
@@ -136,6 +188,7 @@ impl Default for Preferences {
             presence_interval: 30,
             bio_clock: false,
             base_bio: None,
+            look: Look::default(),
         }
     }
 }

@@ -64,6 +64,8 @@ pub struct App {
     pub embeds: HashMap<String, imgur::State>,
     /// A tray icon exists, so closing the window hides it instead of quitting.
     pub tray: bool,
+    /// macOS: the menu bar icon still has to be made.
+    tray_pending: bool,
     pub hidden: bool,
     /// The main window, once the boot screen is done.
     pub main_window: Option<window::Id>,
@@ -173,6 +175,7 @@ pub struct PresenceState {
 pub enum SettingsTab {
     General,
     Appearance,
+    Customize,
     Chat,
     Notifications,
     Presence,
@@ -309,6 +312,9 @@ pub enum Msg {
     ServerReset,
     SetTheme(usize),
     SetScale(f32),
+    SetLook(kordus_storage::Look),
+    ResetLook,
+    PreviewPopup,
     ToggleClock24(bool),
     ToggleHideActivity(bool),
     ToggleQuietHours(bool),
@@ -387,10 +393,18 @@ impl App {
         let accounts = store.accounts().unwrap_or_default();
         let active = store.active_account().ok().flatten();
         let app_prefs = store.preferences(0).unwrap_or_default();
+        crate::theme::set_tweaks(crate::theme::Tweaks::from_look(&app_prefs.look));
         crate::theme::set_theme(app_prefs.theme);
+        crate::windows::set_popup_corner(app_prefs.look.popup_corner);
+        if !app_prefs.look.show_dock {
+            crate::windows::set_dock_visible(false);
+        }
         let http = kordus_api::http::client();
         let (player, load_sounds) = sound::Player::start(http.clone(), paths.cache.join("audio"));
-        let tray = tray::install(app_prefs.dnd);
+        // macOS: the menu bar icon can only be made once the app is running,
+        // so it is added on the first tick (see `ensure_tray`).
+        let tray = app_prefs.look.tray_icon && !cfg!(target_os = "macos") && tray::install(app_prefs.dnd);
+        let tray_pending = cfg!(target_os = "macos") && app_prefs.look.tray_icon;
         let mut app = App {
             store: Arc::new(Mutex::new(store)),
             vault: Arc::new(KeyringStore),
@@ -410,6 +424,7 @@ impl App {
             sound: player,
             embeds: HashMap::new(),
             tray,
+            tray_pending,
             hidden: false,
             main_window: None,
             splash: None,
@@ -444,9 +459,15 @@ impl App {
                 app.app_prefs.theme = t;
                 crate::theme::set_theme(t);
             }
+            if let Some(l) = std::env::var("KORDUS_PREVIEW_LOOK").ok().and_then(|j| serde_json::from_str::<kordus_storage::Look>(&j).ok()) {
+                crate::theme::set_tweaks(crate::theme::Tweaks::from_look(&l));
+                crate::theme::set_theme(app.app_prefs.theme);
+                app.app_prefs.look = l;
+            }
             if let Ok(t) = std::env::var("KORDUS_PREVIEW_SETTINGS") {
                 let tab = match t.as_str() {
                     "appearance" => SettingsTab::Appearance,
+                    "customize" => SettingsTab::Customize,
                     "chat" => SettingsTab::Chat,
                     "notifications" => SettingsTab::Notifications,
                     "presence" => SettingsTab::Presence,
@@ -840,6 +861,13 @@ impl App {
         Task::batch(tasks)
     }
 
+    fn ensure_tray(&mut self) {
+        if self.tray_pending {
+            self.tray_pending = false;
+            self.tray = tray::install(self.app_prefs.dnd);
+        }
+    }
+
     fn quit(&mut self) -> Task<Msg> {
         self.restore_bio();
         let save = self.save_snapshot_task();
@@ -988,7 +1016,7 @@ impl App {
 
     /// Started with `--hidden` (e.g. from Windows startup): stay in the tray.
     fn hidden_start(&self) -> bool {
-        self.tray && std::env::args().any(|a| a == "--hidden")
+        (self.tray || self.tray_pending) && std::env::args().any(|a| a == "--hidden")
     }
 
     fn main_id(&self) -> Task<window::Id> {
@@ -1737,8 +1765,10 @@ impl App {
                 Task::none()
             }
             Msg::Tick => {
-                // Pop-ups close after 7 s.
-                let (old, keep): (Vec<Popup>, Vec<Popup>) = std::mem::take(&mut self.popups).into_iter().partition(|p| p.born.elapsed() > Duration::from_secs(7));
+                self.ensure_tray();
+                // Pop-ups close after the time set in Settings (7 s by default).
+                let secs = u64::from(self.app_prefs.look.popup_seconds.clamp(3, 30));
+                let (old, keep): (Vec<Popup>, Vec<Popup>) = std::mem::take(&mut self.popups).into_iter().partition(|p| p.born.elapsed() > Duration::from_secs(secs));
                 self.popups = keep;
                 Task::batch(old.into_iter().map(|p| window::close(p.id)))
             }
@@ -1805,6 +1835,36 @@ impl App {
                 crate::theme::set_theme(i);
                 self.save_app_prefs();
                 Task::none()
+            }
+            Msg::SetLook(look) => {
+                let old = std::mem::replace(&mut self.app_prefs.look, look);
+                let new = self.app_prefs.look.clone();
+                crate::theme::set_tweaks(crate::theme::Tweaks::from_look(&new));
+                crate::windows::set_popup_corner(new.popup_corner);
+                if new.show_dock != old.show_dock {
+                    crate::windows::set_dock_visible(new.show_dock);
+                }
+                if new.tray_icon != old.tray_icon {
+                    if new.tray_icon {
+                        self.tray = tray::install(self.app_prefs.dnd);
+                    } else {
+                        tray::remove();
+                        self.tray = false;
+                    }
+                }
+                self.save_app_prefs();
+                Task::none()
+            }
+            Msg::ResetLook => self.update(Msg::SetLook(kordus_storage::Look::default())),
+            Msg::PreviewPopup => {
+                let from = PopupFrom {
+                    name: "Kordus".into(),
+                    context: "preview".into(),
+                    color: None,
+                    avatar: None,
+                    ping: true,
+                };
+                self.popup(from, "This is how pop-ups look and where they show up.".into(), None)
             }
             Msg::SetScale(v) => {
                 self.app_prefs.ui_scale = ((v * 20.0).round() / 20.0).clamp(0.8, 1.5);
@@ -2729,6 +2789,17 @@ fn env_event(ev: Event, _status: event::Status, id: window::Id) -> Option<Msg> {
             if modifiers.command() && (c.as_str() == "f" || c.as_str() == "k") =>
         {
             Some(if c.as_str() == "f" { Msg::ToggleSearch } else { Msg::ToggleSwitcher })
+        }
+        // macOS has no app menu here, so the usual Cmd shortcuts are mapped by hand.
+        Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. })
+            if cfg!(target_os = "macos") && modifiers.logo() && matches!(c.as_str(), "q" | "w" | "," | "m") =>
+        {
+            Some(match c.as_str() {
+                "q" => Msg::Tray(TrayAction::Quit),
+                "w" => Msg::CloseMain,
+                "m" => Msg::WindowMinimize,
+                _ => Msg::OpenSettings,
+            })
         }
         Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(n), modifiers, .. })
             if modifiers.alt() && matches!(n, keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowDown) =>

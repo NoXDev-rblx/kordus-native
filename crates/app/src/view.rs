@@ -98,7 +98,7 @@ fn emoji_text_font<'a>(text: &str, size: f32, color: Color, font: Font) -> El<'a
 }
 
 fn label<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(s).size(TEXT_SIZE).font(MONO())
+    text(s).size(TEXT_SIZE()).font(MONO())
 }
 
 fn heading<'a>(app: &App, s: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
@@ -214,7 +214,7 @@ fn popup_view<'a>(app: &'a App, p: &'a Popup) -> El<'a> {
 }
 
 /// Windows UI font for pop-ups (like Steam's); other systems fall back to their sans-serif.
-const POPUP_FONT: Font = Font::with_name("Segoe UI");
+const POPUP_FONT: Font = crate::theme::SANS;
 const POPUP_GREEN: Color = Color::from_rgb(0x59 as f32 / 255.0, 0xBF as f32 / 255.0, 0x40 as f32 / 255.0);
 const POPUP_MUTED: Color = Color::from_rgb(0x8F as f32 / 255.0, 0x98 as f32 / 255.0, 0xA0 as f32 / 255.0);
 const POPUP_TEXT: Color = Color::from_rgb(0xB8 as f32 / 255.0, 0xBC as f32 / 255.0, 0xBF as f32 / 255.0);
@@ -260,13 +260,18 @@ fn title_bar_view(app: &App) -> El<'_> {
             .on_press(msg)
             .into()
     };
-    let bar = row![
-        drag,
-        ctl("—", Msg::WindowMinimize, false),
-        ctl(if app.maximized { "❐" } else { "□" }, Msg::WindowToggleMaximize, false),
-        ctl("✕", Msg::CloseMain, true),
-    ]
-    .height(TITLE_BAR);
+    // macOS draws its own traffic lights over the left end of the bar.
+    let bar = if cfg!(target_os = "macos") {
+        row![space().width(72), drag].height(TITLE_BAR)
+    } else {
+        row![
+            drag,
+            ctl("—", Msg::WindowMinimize, false),
+            ctl(if app.maximized { "❐" } else { "□" }, Msg::WindowToggleMaximize, false),
+            ctl("✕", Msg::CloseMain, true),
+        ]
+        .height(TITLE_BAR)
+    };
     container(bar).width(Length::Fill).style(window_title).into()
 }
 
@@ -531,7 +536,7 @@ fn rooms_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
             name_row = name_row.push(label(format!("({}) ", r.unread)).color(if r.mentions > 0 { ERROR() } else { SIDE_FG() }).font(if selected { MONO_BOLD() } else { MONO() }));
         }
         name_row = name_row.push(label(r.room.name.as_str()).font(if selected { MONO_BOLD() } else { MONO() }));
-        let content = column![name_row, label(status).size(TEXT_SIZE * 0.75)];
+        let content = column![name_row, label(status).size(TEXT_SIZE() * 0.75)];
         list = list.push(button(content).width(Length::Fill).padding(4).style(list_button(selected)).on_press(Msg::SwitchRoom(r.room.id)));
     }
     let footer = row![
@@ -644,7 +649,7 @@ fn messages_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
     .style(title_bar);
 
     let (visible, start, more) = m.visible();
-    let mut col = column![].padding(8).spacing(2);
+    let mut col = column![].padding(8).spacing(crate::theme::message_spacing());
     if more {
         col = col.push(container(link_button("Load older messages", Msg::LoadOlder)).width(Length::Fill).align_x(Horizontal::Center));
     }
@@ -689,7 +694,7 @@ fn messages_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
         let bar = container(
             row![
                 rich_text::<'_, Link, _, _, _>(vec![span("Replying to ").color(MUTED()), span(format!("@{name}")).color(LINK()), span(format!("  \"{quote}\"")).color(MUTED())])
-                    .size(TEXT_SIZE)
+                    .size(TEXT_SIZE())
                     .font(MONO())
                     .width(Length::Fill),
                 button(label("× cancel")).padding([0, 6]).style(message_button).on_press(Msg::CancelReply),
@@ -712,7 +717,7 @@ fn messages_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
             header,
             container(
                 row![
-                    text_input("Search messages in this room…", q).id(Id::new(SEARCH_ID)).on_input(Msg::SearchInput).size(TEXT_SIZE).padding(3).font(MONO()),
+                    text_input("Search messages in this room…", q).id(Id::new(SEARCH_ID)).on_input(Msg::SearchInput).size(TEXT_SIZE()).padding(3).font(MONO()),
                     label(if query.is_some() { format!("{matches} found") } else { String::new() }).color(MUTED()),
                     button(label("×")).padding([0, 6]).style(message_button).on_press(Msg::ToggleSearch),
                 ]
@@ -838,12 +843,12 @@ fn message_row<'a>(app: &'a App, s: &'a Session, cm: &'a ChatMessage, prev: Opti
     let alpha = if cm.pending.is_some() { 0.3 } else { 1.0 };
     let fade = |c: Color| Color { a: c.a * alpha, ..c };
     let (base_color, italic, bold, size) = match m.kind {
-        MessageType::Error => (ERROR(), false, false, TEXT_SIZE),
-        MessageType::Activity => (MUTED(), true, false, TEXT_SIZE),
-        MessageType::Motd => (MOTD(), false, false, TEXT_SIZE),
-        MessageType::Announcement if layout == Layout::Kordus => (ANNOUNCE(), false, true, TEXT_SIZE * 1.6),
-        MessageType::Announcement => (ANNOUNCE(), false, true, TEXT_SIZE),
-        _ => (FG(), false, false, TEXT_SIZE),
+        MessageType::Error => (ERROR(), false, false, TEXT_SIZE()),
+        MessageType::Activity => (MUTED(), true, false, TEXT_SIZE()),
+        MessageType::Motd => (MOTD(), false, false, TEXT_SIZE()),
+        MessageType::Announcement if layout == Layout::Kordus => (ANNOUNCE(), false, true, TEXT_SIZE() * 1.6),
+        MessageType::Announcement => (ANNOUNCE(), false, true, TEXT_SIZE()),
+        _ => (FG(), false, false, TEXT_SIZE()),
     };
     let user_msg = m.kind == MessageType::User && m.user.is_some();
     let grouped = layout == Layout::Cozy && same_group(prev, m);
@@ -932,9 +937,9 @@ fn message_row<'a>(app: &'a App, s: &'a Session, cm: &'a ChatMessage, prev: Opti
     if let Some((name, quote)) = reply {
         body = body.push(
             row![
-                container(space()).width(2).height(TEXT_SIZE + 2.0).style(|_| container::Style { background: Some(MUTED().into()), ..Default::default() }),
+                container(space()).width(2).height(TEXT_SIZE() + 2.0).style(|_| container::Style { background: Some(MUTED().into()), ..Default::default() }),
                 rich_text::<'_, Link, _, _, _>(vec![span(format!("@{name} ")).color(LINK()).font(MONO_BOLD()), span(quote.to_owned()).color(MUTED()).font(Font { style: font::Style::Italic, ..MONO() })])
-                    .size(TEXT_SIZE * 0.9)
+                    .size(TEXT_SIZE() * 0.9)
                     .wrapping(Wrapping::None),
             ]
             .spacing(6)
@@ -953,7 +958,7 @@ fn message_row<'a>(app: &'a App, s: &'a Session, cm: &'a ChatMessage, prev: Opti
         Layout::Cozy if user_msg && !grouped => {
             let u = m.user.as_ref().unwrap();
             let color = fade(t::name_color(t::parse_color(u.color.as_deref())));
-            let mut name = button(text(u.display_name().to_owned()).size(TEXT_SIZE + 1.0).font(MONO_BOLD()).color(color)).padding(0).style(text_button(color));
+            let mut name = button(text(u.display_name().to_owned()).size(TEXT_SIZE() + 1.0).font(MONO_BOLD()).color(color)).padding(0).style(text_button(color));
             if let Some(id) = u.id {
                 name = name.on_press(Msg::ShowProfile(id));
             }
@@ -966,14 +971,17 @@ fn message_row<'a>(app: &'a App, s: &'a Session, cm: &'a ChatMessage, prev: Opti
             if let Some(c) = created {
                 let today = c.date_naive() == chrono::Local::now().date_naive();
                 let when = if today { format!("Today at {}", clock(app, c, false)) } else { format!("{} {}", c.format("%Y-%m-%d"), clock(app, c, false)) };
-                head = head.push(text(when).size(TEXT_SIZE * 0.8).color(MUTED()));
+                head = head.push(text(when).size(TEXT_SIZE() * 0.8).color(MUTED()));
             }
             let av: El = match u.id {
                 Some(id) => mouse_area(sender_avatar(app, s, u, GUTTER)).on_press(Msg::ShowProfile(id)).interaction(iced::mouse::Interaction::Pointer).into(),
                 None => sender_avatar(app, s, u, GUTTER),
             };
-            container(row![av, column![head, body].spacing(2).width(Length::Fill)].spacing(10)).padding(Padding { top: if prev.is_some() { 8.0 } else { 0.0 }, ..Padding::ZERO }).into()
+            let main = column![head, body].spacing(2).width(Length::Fill);
+            let line: El = if t::tweaks().avatars { row![av, main].spacing(10).into() } else { main.into() };
+            container(line).padding(Padding { top: if prev.is_some() { 8.0 } else { 0.0 }, ..Padding::ZERO }).into()
         }
+        Layout::Cozy if !t::tweaks().avatars => body,
         Layout::Cozy => {
             let side: El = match (grouped && s.hovered == Some(abs), created) {
                 (true, Some(c)) => container(text(clock(app, c, false)).size(9).color(MUTED())).width(GUTTER).align_x(Horizontal::Right).into(),
@@ -991,10 +999,10 @@ fn message_row<'a>(app: &'a App, s: &'a Session, cm: &'a ChatMessage, prev: Opti
             if let Some(c) = created {
                 let today = c.date_naive() == chrono::Local::now().date_naive();
                 let stamp = if today { clock(app, c, true) } else { format!("{} {}", c.format("%Y-%m-%d"), clock(app, c, true)) };
-                meta = meta.push(container(label(stamp).size(TEXT_SIZE * 0.8)).padding([0, 6]));
+                meta = meta.push(container(label(stamp).size(TEXT_SIZE() * 0.8)).padding([0, 6]));
             }
         }
-        let small = |l: &'static str, msg: Msg| button(label(l).size(TEXT_SIZE * 0.8)).padding([1, 6]).style(message_button).on_press(msg);
+        let small = |l: &'static str, msg: Msg| button(label(l).size(TEXT_SIZE() * 0.8)).padding([1, 6]).style(message_button).on_press(msg);
         if user_msg && cm.pending.is_none() && s.model.can_write_current() {
             let name = m.user.as_ref().map(|u| u.display_name().to_owned()).unwrap_or_default();
             meta = meta.push(small("reply", Msg::ReplyTo(name.clone(), m.text.clone())));
@@ -1051,7 +1059,7 @@ fn switcher<'a>(s: &'a Session, q: &'a str) -> El<'a> {
     }
     let body = column![
         label("Jump to a room").color(MUTED()),
-        text_input("Room name…", q).id(Id::new(SWITCHER_ID)).on_input(Msg::SwitcherInput).on_submit(Msg::SwitcherPick(None)).size(TEXT_SIZE + 2.0).padding(5).font(MONO()),
+        text_input("Room name…", q).id(Id::new(SWITCHER_ID)).on_input(Msg::SwitcherInput).on_submit(Msg::SwitcherPick(None)).size(TEXT_SIZE() + 2.0).padding(5).font(MONO()),
         list,
         label("Enter to open · Esc to close · Alt+↑/↓ to step through rooms").size(10).color(MUTED()),
     ]
@@ -1083,7 +1091,7 @@ fn embeds<'a>(app: &'a App, m: &Message) -> Option<El<'a>> {
                 any = true;
             }
             Some(imgur::State::Loading) | None => {
-                r = r.push(label("loading image…").size(TEXT_SIZE * 0.8).color(MUTED()));
+                r = r.push(label("loading image…").size(TEXT_SIZE() * 0.8).color(MUTED()));
                 any = true;
             }
             Some(imgur::State::Failed) => {}
@@ -1122,11 +1130,11 @@ fn emoji_picker<'a>(p: &'a Picker) -> El<'a> {
     if list.is_empty() {
         grid = grid.push(label("No emoji found").color(MUTED()));
     }
-    let search = text_input("Search emoji…", &p.query).on_input(Msg::EmojiQuery).size(TEXT_SIZE).padding(4);
+    let search = text_input("Search emoji…", &p.query).on_input(Msg::EmojiQuery).size(TEXT_SIZE()).padding(4);
     let body = column![
         tabs,
         search,
-        label(title).size(TEXT_SIZE * 0.85).color(MUTED()),
+        label(title).size(TEXT_SIZE() * 0.85).color(MUTED()),
         scrollable(grid)
             .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().spacing(4)))
             .width(Length::Fill)
@@ -1212,7 +1220,7 @@ fn composer_panel<'a>(app: &'a App, s: &'a Session) -> El<'a> {
             .on_action(Msg::Compose)
             .height(Length::Fill)
             .padding(4)
-            .size(TEXT_SIZE)
+            .size(TEXT_SIZE())
             .font(MONO())
             .style(t::editor)
             .key_binding(move |kp| {
@@ -1309,7 +1317,7 @@ fn dialog<'a>(app: &'a App, s: &'a Session, d: &'a Dialog) -> El<'a> {
             let mut col = column![
                 preview,
                 label("Why are you reporting this message or user?"),
-                text_editor(reason).on_action(Msg::ReportReason).placeholder("Report reason...").height(70).size(TEXT_SIZE).style(boxed_editor),
+                text_editor(reason).on_action(Msg::ReportReason).placeholder("Report reason...").height(70).size(TEXT_SIZE()).style(boxed_editor),
             ]
             .spacing(6);
             if *error {
@@ -1392,11 +1400,188 @@ fn message_preview_text(m: &Message, me: UserId) -> El<'_> {
         let font = piece_font(&p, false);
         push_text(&mut spans, &p.text, false, &|sp| sp.font(font).underline(p.underline).color(FG()));
     }
-    rich_text(spans).size(TEXT_SIZE).into()
+    rich_text(spans).size(TEXT_SIZE()).into()
+}
+
+/// Accent presets for Settings > Appearance.
+const ACCENTS: [&str; 10] = ["#38fa97", "#5865f2", "#e01e5a", "#f0a020", "#1d9bf0", "#a970ff", "#ff5c8a", "#2ec4b6", "#e98b49", "#dcdcdc"];
+
+/// A row of choices, one of them selected.
+fn choices<'a>(name: &'a str, items: &[&'a str], current: u8, msg: impl Fn(u8) -> Msg) -> El<'a> {
+    let mut r = row![].spacing(4).align_y(Vertical::Center);
+    for (i, it) in items.iter().enumerate() {
+        r = r.push(button(label(*it).wrapping(Wrapping::None)).padding([2, 8]).style(list_button(i as u8 == current)).on_press(msg(i as u8)));
+    }
+    row![label(name).width(110), r.wrap().vertical_spacing(4)].align_y(Vertical::Center).into()
+}
+
+/// A `#rrggbb` color field with a swatch; empty keeps the theme's color.
+fn color_field<'a>(name: &'a str, value: &Option<String>, set: impl Fn(Option<String>) -> Msg + 'a) -> El<'a> {
+    let raw = value.clone().unwrap_or_default();
+    let shown = t::parse_hex(&raw);
+    let swatch = container(space().width(18).height(18)).style(move |_| container::Style {
+        background: shown.map(Into::into),
+        border: iced::Border { color: BORDER(), width: 1.0, radius: 2.0.into() },
+        ..Default::default()
+    });
+    let bad = !raw.is_empty() && shown.is_none();
+    let set = std::rc::Rc::new(set);
+    let s2 = set.clone();
+    row![
+        label(name).width(110),
+        swatch,
+        text_input("theme default", &raw)
+            .on_input(move |v| s2(if v.trim().is_empty() { None } else { Some(v.trim().chars().take(7).collect()) }))
+            .size(TEXT_SIZE())
+            .font(MONO())
+            .padding(3)
+            .width(110),
+        button(label("reset")).padding([1, 6]).style(message_button).on_press(set(None)),
+        label(if bad { "use #rrggbb" } else { "" }).color(ERROR()),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center)
+    .into()
+}
+
+/// Settings > Appearance > Customize: changes on top of the chosen theme.
+fn customize<'a>(l: &kordus_storage::Look) -> El<'a> {
+    let with = |f: &dyn Fn(&mut kordus_storage::Look)| {
+        let mut n = l.clone();
+        f(&mut n);
+        Msg::SetLook(n)
+    };
+    let mut accents = row![label("Accent").width(110)].spacing(4).align_y(Vertical::Center);
+    for hex in ACCENTS {
+        let c = t::parse_hex(hex).unwrap_or(Color::WHITE);
+        let on = l.accent.as_deref() == Some(hex);
+        accents = accents.push(
+            button(space().width(16).height(16))
+                .padding(0)
+                .style(move |_, st| button::Style {
+                    background: Some(c.into()),
+                    border: iced::Border {
+                        color: if on || st == button::Status::Hovered { WHITE() } else { Color::TRANSPARENT },
+                        width: 2.0,
+                        radius: 3.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(with(&|n| n.accent = Some(hex.to_owned()))),
+        );
+    }
+    let mut col = column![
+        section("CUSTOMIZE"),
+        label("These go on top of any theme. Leave a color empty to keep the theme's.").color(MUTED()),
+        accents,
+        color_field("Accent color", &l.accent, {
+            let l = l.clone();
+            move |v| Msg::SetLook(kordus_storage::Look { accent: v, ..l.clone() })
+        }),
+        color_field("Background", &l.background, {
+            let l = l.clone();
+            move |v| Msg::SetLook(kordus_storage::Look { background: v, ..l.clone() })
+        }),
+        color_field("Text", &l.text, {
+            let l = l.clone();
+            move |v| Msg::SetLook(kordus_storage::Look { text: v, ..l.clone() })
+        }),
+        choices("Font", &["Theme", "Sans-serif", "Monospace"], l.font, |v| with(&|n| n.font = v)),
+        choices("Corners", &["Theme", "Square", "Rounded", "Round"], l.corners, |v| with(&|n| n.corners = v)),
+        choices("Spacing", &["Compact", "Normal", "Roomy"], l.density, |v| with(&|n| n.density = v)),
+        row![
+            label("Text size").width(110),
+            iced::widget::slider(10.0..=20.0f32, l.text_size, {
+                let l = l.clone();
+                move |v| Msg::SetLook(kordus_storage::Look { text_size: v, ..l.clone() })
+            })
+            .step(1.0f32)
+            .width(Length::Fill),
+            label(format!("{:.0} pt", l.text_size)).width(48),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+        checkbox(l.avatars)
+            .label("Avatars next to messages (Blurple and Aubergine)")
+            .on_toggle({
+                let l = l.clone();
+                move |v| Msg::SetLook(kordus_storage::Look { avatars: v, ..l.clone() })
+            })
+            .size(14)
+            .text_size(TEXT_SIZE())
+            .font(MONO())
+            .style(t::check_box),
+    ]
+    .spacing(8);
+    col = column![col]
+        .push(section("POP-UPS"))
+        .push(choices(
+            "Corner",
+            &["Usual", "Top right", "Bottom right", "Top left", "Bottom left"],
+            l.popup_corner,
+            |v| with(&|n| n.popup_corner = v),
+        ))
+        .push(
+            row![
+                label("Stay up for").width(110),
+                iced::widget::slider(3..=30u8, l.popup_seconds.clamp(3, 30), {
+                    let l = l.clone();
+                    move |v| Msg::SetLook(kordus_storage::Look { popup_seconds: v, ..l.clone() })
+                })
+                .width(Length::Fill),
+                label(format!("{} s", l.popup_seconds)).width(48),
+                button(label("Test")).padding([1, 8]).style(dialog_button(false)).on_press(Msg::PreviewPopup),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .push(section(if cfg!(target_os = "macos") { "MENU BAR AND DOCK" } else { "TRAY" }))
+        .push(
+            checkbox(l.tray_icon)
+                .label(if cfg!(target_os = "macos") { "Menu bar icon (off: closing the window quits)" } else { "Tray icon (off: closing the window quits)" })
+                .on_toggle({
+                    let l = l.clone();
+                    move |v| Msg::SetLook(kordus_storage::Look { tray_icon: v, ..l.clone() })
+                })
+                .size(14)
+                .text_size(TEXT_SIZE())
+                .font(MONO())
+                .style(t::check_box),
+        )
+        .spacing(8);
+    if cfg!(target_os = "macos") {
+        col = col
+            .push(
+                checkbox(l.show_dock)
+                    .label("Show Kordus in the Dock (off: menu bar only)")
+                    .on_toggle({
+                        let l = l.clone();
+                        move |v| Msg::SetLook(kordus_storage::Look { show_dock: v, tray_icon: l.tray_icon || !v, ..l.clone() })
+                    })
+                    .size(14)
+                    .text_size(TEXT_SIZE())
+                    .font(MONO())
+                    .style(t::check_box),
+            )
+            .push(
+                row![
+                    label("Window opacity").width(110),
+                    iced::widget::slider(60..=100u8, l.opacity.clamp(60, 100), {
+                        let l = l.clone();
+                        move |v| Msg::SetLook(kordus_storage::Look { opacity: v, ..l.clone() })
+                    })
+                    .width(Length::Fill),
+                    label(format!("{}%", l.opacity)).width(48),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center),
+            );
+    }
+    col.push(button(label("Reset all customization")).padding([3, 10]).style(dialog_button(true)).on_press(Msg::ResetLook)).into()
 }
 
 fn check<'a>(on: bool, l: &'a str, msg: fn(bool) -> Msg) -> El<'a> {
-    checkbox(on).label(l).on_toggle(msg).size(14).text_size(TEXT_SIZE).font(MONO()).style(t::check_box).into()
+    checkbox(on).label(l).on_toggle(msg).size(14).text_size(TEXT_SIZE()).font(MONO()).style(t::check_box).into()
 }
 
 fn section<'a>(l: &'a str) -> El<'a> {
@@ -1419,6 +1604,7 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session, tab: SettingsTab) -> El<'a>
     let tabs = [
         (SettingsTab::General, "General"),
         (SettingsTab::Appearance, "Appearance"),
+        (SettingsTab::Customize, "Customize"),
         (SettingsTab::Chat, "Chat"),
         (SettingsTab::Notifications, "Notifications"),
         (SettingsTab::Presence, "Rich presence"),
@@ -1434,9 +1620,9 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session, tab: SettingsTab) -> El<'a>
     let body: El = match tab {
         SettingsTab::General => column![
             section("STARTUP"),
-            check(p.autostart, "Start Kordus Native when Windows starts", Msg::ToggleAutostart),
-            check(p.start_minimized, "Start hidden in the tray", Msg::ToggleStartMinimized),
-            check(p.custom_titlebar, "Kordus title bar (off: Windows title bar)", Msg::ToggleTitlebar),
+            check(p.autostart, if cfg!(target_os = "macos") { "Open Kordus Native when you log in" } else { "Start Kordus Native when Windows starts" }, Msg::ToggleAutostart),
+            check(p.start_minimized, if cfg!(target_os = "macos") { "Start hidden in the menu bar" } else { "Start hidden in the tray" }, Msg::ToggleStartMinimized),
+            check(p.custom_titlebar, if cfg!(target_os = "macos") { "Kordus title bar (off: the standard macOS one)" } else { "Kordus title bar (off: Windows title bar)" }, Msg::ToggleTitlebar),
             section("SOUND"),
             check(p.sfx, "Sound effects", Msg::ToggleSfx),
             row![label("Volume").width(80), iced::widget::slider(0..=100u8, p.sfxvol, Msg::SfxVolume).on_release(Msg::SfxVolumeDone).width(Length::Fill), label(format!("{}%", p.sfxvol)).width(40)]
@@ -1475,6 +1661,7 @@ fn settings_dialog<'a>(app: &'a App, s: &'a Session, tab: SettingsTab) -> El<'a>
             .spacing(8)
             .into()
         }
+        SettingsTab::Customize => customize(&p.look),
         SettingsTab::Chat => column![
             section("MESSAGES"),
             check(p.timestamps, "Always show timestamps (IRC Classic always does)", Msg::ToggleTimestamps),
@@ -1534,7 +1721,7 @@ fn server_settings<'a>(app: &'a App) -> El<'a> {
     let mut col = column![
         label(if cur.is_official() { "Connected to kordusclient.com (the official server).".to_owned() } else { format!("Connected to a custom server: {}", cur.host) }).color(if cur.is_official() { MUTED() } else { AWAY() }),
         row![
-            text_input("https://my-kordus.example", &app.server_input).on_input(Msg::ServerInput).on_submit(Msg::ServerApply).size(TEXT_SIZE).padding(3).font(MONO()),
+            text_input("https://my-kordus.example", &app.server_input).on_input(Msg::ServerInput).on_submit(Msg::ServerApply).size(TEXT_SIZE()).padding(3).font(MONO()),
             button(label("Switch")).padding([2, 10]).style(dialog_button(false)).on_press(Msg::ServerApply),
         ]
         .spacing(6),
@@ -1609,7 +1796,7 @@ fn presence_settings<'a>(app: &'a App, s: &'a Session) -> El<'a> {
     ]
     .spacing(8);
     if p.presence_mode == 1 {
-        col = col.push(row![label("Playing:"), text_input("Godot Engine", &p.presence_custom).on_input(Msg::PresenceCustom).size(TEXT_SIZE).padding(4).font(MONO())].spacing(6).align_y(Vertical::Center));
+        col = col.push(row![label("Playing:"), text_input("Godot Engine", &p.presence_custom).on_input(Msg::PresenceCustom).size(TEXT_SIZE()).padding(4).font(MONO())].spacing(6).align_y(Vertical::Center));
     }
     if p.presence_mode == 2 {
         col = col.push(label("Detects Steam games and common apps (Godot, Blender, VS Code, Photoshop…) from the window you have open.").size(11).color(MUTED()));
@@ -1652,7 +1839,7 @@ fn highlights_editor<'a>(app: &'a App, s: &'a Session) -> El<'a> {
         words = words.push(button(label(format!("{w} ×"))).padding([1, 6]).style(dialog_button(false)).on_press(Msg::RemoveHighlight(w.clone())));
     }
     let add = row![
-        text_input("add a word…", &s.highlight_input).on_input(Msg::HighlightInput).on_submit(Msg::AddHighlight).size(TEXT_SIZE).padding(3),
+        text_input("add a word…", &s.highlight_input).on_input(Msg::HighlightInput).on_submit(Msg::AddHighlight).size(TEXT_SIZE()).padding(3),
         dbutton("Add", false, Some(Msg::AddHighlight)),
     ]
     .spacing(4);
@@ -1704,13 +1891,13 @@ fn profile_popup<'a>(app: &'a App, s: &'a Session, id: UserId) -> El<'a> {
         Role::Administrator => col = col.push(container(label("This user is an administrator")).width(Length::Fill).padding([2, 8]).style(role_banner(Role::Administrator))),
         Role::User => {}
     }
-    let name = text(p.user.display_name()).size(TEXT_SIZE * 1.5).color(t::parse_color(p.user.color.as_deref()));
-    col = col.push(row![avatar(app, p.user.pfphash.as_deref(), 64.0), column![name, label(joined_text(p)).size(TEXT_SIZE * 0.8).color(MUTED())].spacing(2)].spacing(6));
+    let name = text(p.user.display_name()).size(TEXT_SIZE() * 1.5).color(t::parse_color(p.user.color.as_deref()));
+    col = col.push(row![avatar(app, p.user.pfphash.as_deref(), 64.0), column![name, label(joined_text(p)).size(TEXT_SIZE() * 0.8).color(MUTED())].spacing(2)].spacing(6));
     col = col.push(hline(|_| container::Style { background: Some(Color { a: 0.1, ..FG() }.into()), ..Default::default() }));
     if let Some(bio) = p.user.bio.as_deref().filter(|b| !b.is_empty()) {
-        col = col.push(heading(app, "BIO", TEXT_SIZE + 2.0)).push(container(scrollable(emoji_text(bio, TEXT_SIZE, BIO())).height(Length::Shrink)).max_height(110));
+        col = col.push(heading(app, "BIO", TEXT_SIZE() + 2.0)).push(container(scrollable(emoji_text(bio, TEXT_SIZE(), BIO())).height(Length::Shrink)).max_height(110));
     }
-    col = col.push(heading(app, "OWNED GAMES", TEXT_SIZE + 2.0)).push(games_row(app, p.user.owned.as_deref().unwrap_or(&[])));
+    col = col.push(heading(app, "OWNED GAMES", TEXT_SIZE() + 2.0)).push(games_row(app, p.user.owned.as_deref().unwrap_or(&[])));
     container(col).padding(8).width(300).style(modal).into()
 }
 
@@ -1722,7 +1909,7 @@ fn profile_dialog<'a>(app: &'a App, s: &'a Session, name: &'a str, bio: &'a text
         Role::Administrator => col = col.push(container(label("ADMINISTRATOR")).width(Length::Fill).align_x(Horizontal::Center).padding(8).style(role_banner(Role::Administrator))),
         Role::User => {}
     }
-    let name_input = text_input("", name).on_input(Msg::ProfileName).on_submit(Msg::SubmitName).size(TEXT_SIZE * 1.5).width(212).style(t::input);
+    let name_input = text_input("", name).on_input(Msg::ProfileName).on_submit(Msg::SubmitName).size(TEXT_SIZE() * 1.5).width(212).style(t::input);
     let color_btn = button(space().width(24).height(24))
         .padding(0)
         .style(|_, st| button::Style {
@@ -1731,7 +1918,7 @@ fn profile_dialog<'a>(app: &'a App, s: &'a Session, name: &'a str, bio: &'a text
             ..Default::default()
         })
         .on_press(Msg::OpenColors);
-    let meta = row![label(joined_text(&p)).size(TEXT_SIZE * 0.8).color(MUTED()).width(Length::Fill), iced::widget::tooltip(color_btn, container(label("Change name color")).padding(4).style(commands_popup_style), iced::widget::tooltip::Position::Top)]
+    let meta = row![label(joined_text(&p)).size(TEXT_SIZE() * 0.8).color(MUTED()).width(Length::Fill), iced::widget::tooltip(color_btn, container(label("Change name color")).padding(4).style(commands_popup_style), iced::widget::tooltip::Position::Top)]
         .align_y(Vertical::Center);
     col = col.push(row![avatar(app, p.user.pfphash.as_deref(), 64.0), column![name_input, meta].spacing(4)].spacing(6));
     if let Some(n) = confirm {
@@ -1747,9 +1934,9 @@ fn profile_dialog<'a>(app: &'a App, s: &'a Session, name: &'a str, bio: &'a text
     }
     col = col
         .push(hline(|_| container::Style { background: Some(Color { a: 0.1, ..FG() }.into()), ..Default::default() }))
-        .push(heading(app, "BIO", TEXT_SIZE + 2.0))
-        .push(text_editor(bio).on_action(Msg::ProfileBio).height(7.0 * 17.0).size(TEXT_SIZE).style(boxed_editor))
-        .push(heading(app, "OWNED GAMES", TEXT_SIZE + 2.0))
+        .push(heading(app, "BIO", TEXT_SIZE() + 2.0))
+        .push(text_editor(bio).on_action(Msg::ProfileBio).height(7.0 * 17.0).size(TEXT_SIZE()).style(boxed_editor))
+        .push(heading(app, "OWNED GAMES", TEXT_SIZE() + 2.0))
         .push(games_row(app, p.user.owned.as_deref().unwrap_or(&[])))
         .push(dbutton("Close", false, Some(Msg::CloseDialog)));
     container(col).padding(16).width(330).style(modal).into()
@@ -1761,7 +1948,7 @@ fn color_dialog<'a>(app: &'a App, s: &'a Session, choices: &'a [(f32, f32, f32)]
         span(s.model.me.name.as_str()).color(preview_color),
         span(": Crazy? I Was Crazy Once. They Locked Me In A Room."),
     ])
-    .size(TEXT_SIZE)
+    .size(TEXT_SIZE())
     .wrapping(Wrapping::None);
     let mut grid = column![].spacing(8);
     for r in 0..4 {
