@@ -2682,32 +2682,7 @@ pub fn reply_quote(text: &str) -> String {
     q
 }
 
-/// `*Reply to @name "quote"*` + newline + the message, kept under the length limit.
-pub fn reply_text(name: &str, quote: &str, text: &str) -> String {
-    let mut q: String = quote
-        .chars()
-        .map(|c| match c {
-            '*' | '_' | '\\' => ' ',
-            '"' => '\'',
-            c => c,
-        })
-        .collect();
-    loop {
-        let full = format!("*Reply to @{name} \"{q}\"*\n{text}");
-        if full.chars().count() <= MESSAGE_MAX {
-            return full;
-        }
-        if q.is_empty() {
-            // No room for the reply line: send the message as it is.
-            return text.to_owned();
-        }
-        let n = q.chars().count().saturating_sub(8);
-        q = q.chars().take(n).collect::<String>();
-        if n > 0 {
-            q.push_str("...");
-        }
-    }
-}
+pub use kordus_core::format::reply_text;
 
 fn msg_is_prev(m: &Msg) -> bool {
     matches!(m, Msg::HistoryPrev)

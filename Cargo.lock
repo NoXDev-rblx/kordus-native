@@ -3060,7 +3060,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kordus-api"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "kordus-auth"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "keyring",
  "kordus-api",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "kordus-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "clap",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "kordus-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "kordus-api",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "kordus-native"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "directories",
@@ -3158,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "kordus-storage"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "kordus-api",
  "rusqlite",

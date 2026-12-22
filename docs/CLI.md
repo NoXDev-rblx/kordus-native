@@ -1,81 +1,132 @@
-# kordus: Kordus in the terminal
-
-`kordus` is a full chat client for the terminal, plus a few subcommands for
-scripts and bots. It shares accounts with the desktop app.
-
-## Install (Linux)
-
-```sh
-install -m 755 kordus-linux-x86_64 ~/.local/bin/kordus   # any distro, statically linked
-kordus login      # shows a QR code; scan it in the Steam app (Steam Guard > scan)
-kordus            # open the chat
-```
-
-The session is kept in your desktop keyring (GNOME Keyring, KWallet or another
-Secret Service), never in a file. On a server without a keyring, use the
-Windows or desktop build to run bots instead.
-
-## The chat client
-
-`kordus` (or `kordus -r "factory floor"` to open a room first).
-
-| Key | |
-|---|---|
-| Enter | send |
-| Tab / Shift+Tab, Ctrl+N / Ctrl+P, Alt+↑/↓ | next / previous room |
-| `@na` + Tab | complete a name |
-| ↑ / ↓ in an empty line | your earlier messages |
-| PgUp / PgDn, mouse wheel | scroll; Esc jumps back down |
-| Ctrl+A / Ctrl+E, Ctrl+U, Ctrl+W | start / end of line, delete to start, delete word |
-| Ctrl+L | hide or show the people list |
-| Ctrl+C | quit |
-
-Commands: `/join room`, `/reply name` (quotes their last message, like the
-desktop app's reply), `/keys`, `/quit`. Anything else starting with `/`
-(`/help`, `/me`, `/shoot`, `/tower`…) goes to the server as usual.
-A ping rings the terminal bell (`--no-bell` to turn it off). Colors, bold,
-italic and underline follow the site's formatting.
-
 # kordus
 
-A terminal client for scripts and bots. It uses the same protocol, sign-in and
-saved accounts as the desktop app (same SQLite account list, same OS keyring
-entries). The session cookie is never printed or written outside the keyring.
+Kordus in your terminal. Chat from a shell, pipe messages around in scripts, or run a bot in whatever language you like.
 
-## Commands
+It shares accounts with the Kordus Native desktop app, so if you're signed in there you're signed in here too.
 
-| Command | What it does |
-|---|---|
-| `kordus login` | Steam QR sign-in in the terminal; saves the account (also visible in the desktop app) |
-| `kordus accounts` / `use <name>` / `logout` | Manage accounts; `--account <name or id>` works on every command |
-| `kordus rooms [--json]` | List rooms |
-| `kordus send -r hall hello there` | Send one message, wait for the server's confirmation, print it as JSON |
-| `kordus listen [-r hall] [--history]` | Print events as JSON lines until stopped |
-| `kordus bot [-r hall] [--min-interval 1500]` | Events as JSON lines on stdout, commands as JSON lines on stdin |
+## Install
 
-## Events (stdout, one JSON object per line)
+**Linux** (any distro, it's one static file):
 
-`ready` (your id and the room list), `message` (`message` object as the server sends it, plus `room_name`),
-`deleted` (`ids`), `profiles` (presence/profile updates), `rooms`, `connected`, `disconnected`, `rejected`, `stopped`, `error`.
+```sh
+install -m 755 kordus-linux-x86_64 ~/.local/bin/kordus
+```
 
-## Bot commands (stdin)
+**Windows:** put `kordus.exe` anywhere on your PATH.
+
+**macOS:** `kordus` comes in the Mac download next to the app.
+
+## Sign in
+
+```sh
+kordus login
+```
+
+A QR code shows up in the terminal. Open the Steam app on your phone, go to Steam Guard, tap "scan a QR code" and point it at the screen. You never type a password into kordus.
+
+Your session is kept in the system keychain (Windows Credential Manager, macOS Keychain, or GNOME Keyring/KWallet on Linux), never in a plain file.
+
+Got more than one account? `kordus accounts` lists them, `kordus use <name>` picks the default, and `--account <name>` works on any command.
+
+## Chat
+
+```sh
+kordus                      # open the chat
+kordus -r "factory floor"   # start in a room
+```
+
+Rooms on the left, chat in the middle, people on the right. The keys you'll actually use:
+
+- **Enter** sends, **Tab** jumps to the next room
+- **@na** then **Tab** finishes a name
+- **↑** brings back what you sent earlier
+- **PgUp/PgDn** or the mouse wheel scrolls, **Esc** jumps back to the bottom
+- **Ctrl+C** quits
+
+`/reply name` answers someone's last message with a quote, `/join room` switches rooms. Every other `/command` (`/me`, `/tower`, …) goes to the server as usual. If someone pings you, the terminal bell rings (turn it off with `--no-bell`).
+
+## Scripts
+
+```sh
+kordus rooms                       # list rooms
+kordus send -r hall "back in 5"    # send one message and exit
+kordus listen -r hall              # print every new message as a line of JSON
+```
+
+`listen` is handy with `jq`:
+
+```sh
+kordus listen | jq -r 'select(.type=="message") | .message.text'
+```
+
+## Bots
+
+A bot is any program that reads lines from stdin and prints lines to stdout. kordus handles the connection, sign-in, reconnects and rate limits. Your program just answers events.
+
+```sh
+kordus bot --room robots --prefix ! --exec "python3 dice_bot.py"
+```
+
+- `--room` is where it starts and where plain `send`s go.
+- `--prefix !` turns messages like `!roll 2d6` into ready-made `command` events.
+- `--exec` runs your bot and connects it to kordus. Leave it out to use kordus's own stdin and stdout instead, for example with a pipe.
+
+Two working examples are in the download: `dice_bot.py` (Python) and `greeter_bot.js` (Node).
+
+### What your bot receives
+
+One JSON object per line. The ones you'll care about:
 
 ```json
-{"op":"send","text":"hello","room":"hall"}
-{"op":"join","room":"hall"}
-{"op":"status","value":"online"}
-{"op":"delete","id":123}
-{"op":"profile","id":42}
+{"type":"ready","me":{"id":9,"name":"John Kordus"},"room":31,"prefix":"!"}
+
+{"type":"chat","id":5512,"room":31,"room_name":"robots",
+ "author":{"id":2,"name":"alice","role":"user","color":"#38fa97"},
+ "text":"hey @John Kordus","mentions_me":true,"reply":null,"mine":false}
+
+{"type":"command","name":"roll","args":["2d6"],"rest":"2d6", ...same fields as chat...}
+
+{"type":"sent","ref":"r1","id":5513,"room":31}
+{"type":"error","ref":"r1","error":"messages are limited to 400 characters"}
+```
+
+A few things are already handled for you:
+
+- `text` is clean. Mentions are real names, and a reply's quote line is moved into `reply: {name, quote}`.
+- The bot doesn't see its own messages, unless you pass `--include-self`.
+- `kind` tells you what the line is: a normal message (`user`), `activity` like tower floors, an `announcement`, or an `error` from the server.
+
+You also get `deleted`, `profiles`, `rooms`, `users`, `connected` and `disconnected` events.
+
+### What your bot can send
+
+```json
+{"op":"send","text":"hello"}
+{"op":"send","text":"hello","room":"hall","ref":"r1"}
+{"op":"reply","to":5512,"text":"pong"}
+{"op":"join","room":"robots"}
+{"op":"users"}
 {"op":"rooms"}
+{"op":"status","value":"away"}
+{"op":"rename","name":"John Kordus"}
+{"op":"bio","text":"I roll dice."}
+{"op":"delete","id":5513}
 {"op":"quit"}
 ```
 
-A line that is not JSON is sent as a message to the current room. Sends are
-spaced at least `--min-interval` ms apart (minimum 500 ms). See
-`examples/echo_bot.py` for a complete bot.
+Add `"ref"` to any command and the `sent` or `error` that answers it carries the same `ref`. A line that isn't JSON at all is just sent as a message.
 
-## Rules
+### Be nice
 
-A bot acts as your account. Follow the Kordus rules (the `* RULES` room); the
-server's own limits and moderation apply to bots like anyone else. Nothing in
-the CLI bypasses them.
+The bot posts as a real account, so the site rules apply to it. kordus waits at least 1.5 seconds between messages by default (`--min-interval` changes that, and it never goes below 0.5 s). Keep bots in the rooms meant for them, like **robots**, by passing `--rooms robots`.
+
+## Other servers
+
+Everything takes `--server https://example.com` to talk to a different Kordus server. Without it, kordus uses kordusclient.com, or the server you picked in the desktop app.
+
+## When something's off
+
+- **"no accounts yet"**: run `kordus login` first.
+- **"Sign in again"**: the session expired, so run `kordus login` again.
+- **Linux says it can't reach the keyring**: start GNOME Keyring or KWallet. Headless servers often don't have one.
+- **Want to see what's going on?** Run with `KORDUS_LOG=debug`. Logs go to stderr and never include your session.

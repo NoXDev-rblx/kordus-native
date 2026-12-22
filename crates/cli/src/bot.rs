@@ -15,7 +15,7 @@ use clap::Parser;
 use common::*;
 use games::{Ctx, Games, Saved};
 use kordus_api::socket::{Command, Event};
-use kordus_api::{Message, MessageType, Presence, Role, RoomId, UserId, MESSAGE_MAX};
+use kordus_api::{MessageType, Presence, Role, RoomId, UserId, MESSAGE_MAX};
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
@@ -71,42 +71,7 @@ fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-/// Replaces `%user%` / `%mention%` with names and returns the pinged users.
-fn expand(m: &Message) -> (String, Vec<(UserId, String)>) {
-    let users = m.extra.as_ref().and_then(|e| e.users.clone()).unwrap_or_default();
-    let mut q = users.into_iter();
-    let mut out = String::new();
-    let mut mentions = Vec::new();
-    let mut rest = m.text.as_str();
-    loop {
-        let u = rest.find("%user%").map(|i| (i, 6, false));
-        let mm = rest.find("%mention%").map(|i| (i, 9, true));
-        let next = match (u, mm) {
-            (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
-            (a, b) => a.or(b),
-        };
-        let Some((i, len, is_mention)) = next else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..i]);
-        match q.next() {
-            Some(user) => {
-                let name = user.name.clone().unwrap_or_default();
-                if is_mention {
-                    out.push('@');
-                    if let Some(id) = user.id {
-                        mentions.push((id, name.clone()));
-                    }
-                }
-                out.push_str(&name);
-            }
-            None => out.push_str(&rest[i..i + len]),
-        }
-        rest = &rest[i + len..];
-    }
-    (out, mentions)
-}
+use kordus_core::format::plain_text as expand;
 
 fn clip(s: String) -> String {
     if s.chars().count() <= MESSAGE_MAX {
@@ -349,6 +314,7 @@ fn room_name(c: &Conn, id: RoomId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kordus_api::Message;
     use kordus_api::{MessageExtra, User};
 
     #[test]

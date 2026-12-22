@@ -9,8 +9,9 @@
 //!
 //! The session cookie is never printed, logged or written outside the keyring.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+mod botmode;
 mod common;
 mod tui;
 use common::*;
@@ -18,10 +19,9 @@ use common::*;
 use clap::{Parser, Subcommand};
 use kordus_api::http::KordusHttp;
 use kordus_api::socket::{Command, Event};
-use kordus_api::{Message, Presence, Room, RoomId, MESSAGE_MAX};
+use kordus_api::{Message, Room, RoomId, MESSAGE_MAX};
 use kordus_auth::{CredentialStore, KeyringStore};
 use serde_json::{json, Value};
-use tokio::io::AsyncBufReadExt;
 
 #[derive(Parser)]
 #[command(name = "kordus", version, about = "Kordus Client in the terminal. Run without a subcommand to chat; subcommands are for scripts and bots")]
@@ -75,12 +75,27 @@ enum Cmd {
         #[arg(long)]
         history: bool,
     },
-    /// Bot mode: JSON events on stdout, JSON commands on stdin.
+    /// Bot mode: chat events as JSON lines out, commands as JSON lines in.
     Bot {
         /// Room to join first (name or id).
         #[arg(long, short)]
         room: Option<String>,
-        /// Minimum time between sent messages, in milliseconds.
+        /// Command prefix, like "!" or "kb!": matching messages also arrive as "command" events.
+        #[arg(long, short)]
+        prefix: Option<String>,
+        /// Only report messages from these rooms (comma-separated names or ids).
+        #[arg(long, value_delimiter = ',')]
+        rooms: Vec<String>,
+        /// Run this program as the bot and talk to it over its stdin/stdout.
+        #[arg(long, short)]
+        exec: Option<String>,
+        /// Also report the bot's own messages.
+        #[arg(long)]
+        include_self: bool,
+        /// Add the server's raw message object to each chat event.
+        #[arg(long)]
+        raw: bool,
+        /// Minimum time between sent messages, in milliseconds (at least 500).
         #[arg(long, default_value_t = 1500)]
         min_interval: u64,
     },
@@ -177,131 +192,6 @@ async fn listen(want: Option<&str>, room: Option<String>, history: bool) -> Res<
     Ok(())
 }
 
-/// Commands accepted on stdin in bot mode, one JSON object per line.
-/// A line that is not JSON is sent as a message to the current room.
-fn bot_help() -> Value {
-    json!({"type": "help", "commands": [
-        {"op": "send", "text": "hello", "room": "optional name or id"},
-        {"op": "join", "room": "hall"},
-        {"op": "status", "value": "online | away"},
-        {"op": "delete", "id": 123},
-        {"op": "profile", "id": 42},
-        {"op": "rooms"},
-        {"op": "quit"}
-    ]})
-}
-
-async fn bot(want: Option<&str>, room: Option<String>, min_interval: u64) -> Res<()> {
-    let (mut c, _) = connect(want).await?;
-    let mut current = match room {
-        Some(r) => Some(find_room(&c.rooms, &r)?),
-        None => None,
-    };
-    if let Some(r) = current {
-        c.handle.send(Command::RoomChange(r));
-    }
-    c.handle.send(Command::Status(Presence::Online));
-    emit(&json!({"type": "ready", "me": c.me, "room": current, "rooms": c.rooms}));
-    emit(&bot_help());
-    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let min_gap = Duration::from_millis(min_interval.max(500));
-    let mut last_send = Instant::now() - min_gap;
-    let mut stdin_open = true;
-    loop {
-        tokio::select! {
-            ev = c.events.recv() => {
-                let Some(ev) = ev else { break };
-                if let Event::Rooms(r) = &ev { c.rooms = r.clone(); }
-                if matches!(ev, Event::History(_)) { continue; }
-                let stop = matches!(ev, Event::Stopped);
-                if let Some(v) = event_json(&ev, &c.rooms) { emit(&v); }
-                if stop { break; }
-            }
-            line = stdin.next_line(), if stdin_open => {
-                let line = match line {
-                    Ok(Some(l)) => l,
-                    _ => { stdin_open = false; continue; }
-                };
-                let line = line.trim();
-                if line.is_empty() { continue; }
-                let cmd: Value = if line.starts_with('{') {
-                    match serde_json::from_str(line) {
-                        Ok(v) => v,
-                        Err(e) => { emit(&json!({"type": "error", "error": format!("bad JSON: {e}")})); continue; }
-                    }
-                } else {
-                    json!({"op": "send", "text": line})
-                };
-                match run_bot_command(&mut c, &mut current, &cmd, &mut last_send, min_gap).await {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(e) => emit(&json!({"type": "error", "error": e})),
-                }
-            }
-        }
-    }
-    c.handle.send(Command::Shutdown);
-    Ok(())
-}
-
-/// Returns `Ok(true)` to quit.
-async fn run_bot_command(c: &mut Conn, current: &mut Option<RoomId>, cmd: &Value, last_send: &mut Instant, min_gap: Duration) -> Res<bool> {
-    let op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
-    let room_arg = |c: &Conn| -> Res<Option<RoomId>> {
-        match cmd.get("room") {
-            Some(Value::Number(n)) => Ok(n.as_i64()),
-            Some(Value::String(s)) => find_room(&c.rooms, s).map(Some),
-            _ => Ok(None),
-        }
-    };
-    match op {
-        "send" => {
-            let text = cmd.get("text").and_then(Value::as_str).ok_or("send needs \"text\"")?.to_owned();
-            if text.chars().count() > MESSAGE_MAX {
-                return Err(format!("messages are limited to {MESSAGE_MAX} characters"));
-            }
-            let room = room_arg(c)?.or(*current).ok_or("no room: send {\"op\":\"join\",\"room\":\"name\"} first")?;
-            if *current != Some(room) {
-                c.handle.send(Command::RoomChange(room));
-                *current = Some(room);
-            }
-            // Be a good citizen: space messages out.
-            let wait = min_gap.saturating_sub(last_send.elapsed());
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
-            *last_send = Instant::now();
-            c.handle.send(Command::Chat { room, message: text, pending: None });
-        }
-        "join" => {
-            let room = room_arg(c)?.ok_or("join needs \"room\"")?;
-            c.handle.send(Command::RoomChange(room));
-            *current = Some(room);
-            emit(&json!({"type": "joined", "room": room}));
-        }
-        "status" => {
-            let p = match cmd.get("value").and_then(Value::as_str) {
-                Some("away") => Presence::Away,
-                _ => Presence::Online,
-            };
-            c.handle.send(Command::Status(p));
-        }
-        "delete" => {
-            let id = cmd.get("id").and_then(Value::as_i64).ok_or("delete needs \"id\"")?;
-            c.handle.send(Command::Delete(id));
-        }
-        "profile" => {
-            let id = cmd.get("id").and_then(Value::as_i64).ok_or("profile needs \"id\"")?;
-            c.handle.send(Command::Profile(id));
-        }
-        "rooms" => emit(&json!({"type": "rooms", "rooms": c.rooms})),
-        "help" => emit(&bot_help()),
-        "quit" => return Ok(true),
-        other => return Err(format!("unknown op \"{other}\"")),
-    }
-    Ok(false)
-}
-
 async fn run(cli: Cli) -> Res<()> {
     choose_server(cli.server.as_deref())?;
     let want = cli.account.as_deref();
@@ -356,7 +246,9 @@ async fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Send { room, text } => send_once(want, &room, text.join(" ")).await,
         Cmd::Listen { room, history } => listen(want, room, history).await,
-        Cmd::Bot { room, min_interval } => bot(want, room, min_interval).await,
+        Cmd::Bot { room, prefix, rooms, exec, include_self, raw, min_interval } => {
+            botmode::run(want, botmode::Options { room, prefix, rooms, include_self, raw, exec, min_interval }).await
+        }
     }
 }
 

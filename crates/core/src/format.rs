@@ -193,3 +193,66 @@ pub fn split_reply(text: &str) -> Option<(&str, &str, &str)> {
     Some((name, quote, rest))
 }
 
+/// Replaces `%user%` / `%mention%` with names and returns the pinged users.
+pub fn plain_text(m: &kordus_api::Message) -> (String, Vec<(kordus_api::UserId, String)>) {
+    let users = m.extra.as_ref().and_then(|e| e.users.clone()).unwrap_or_default();
+    let mut q = users.into_iter();
+    let mut out = String::new();
+    let mut mentions = Vec::new();
+    let mut rest = m.text.as_str();
+    loop {
+        let u = rest.find("%user%").map(|i| (i, 6, false));
+        let mm = rest.find("%mention%").map(|i| (i, 9, true));
+        let next = match (u, mm) {
+            (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        let Some((i, len, is_mention)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..i]);
+        match q.next() {
+            Some(user) => {
+                let name = user.name.clone().unwrap_or_default();
+                if is_mention {
+                    out.push('@');
+                    if let Some(id) = user.id {
+                        mentions.push((id, name.clone()));
+                    }
+                }
+                out.push_str(&name);
+            }
+            None => out.push_str(&rest[i..i + len]),
+        }
+        rest = &rest[i + len..];
+    }
+    (out, mentions)
+}
+
+/// `*Reply to @name "quote"*` + newline + the message, kept under the length limit.
+pub fn reply_text(name: &str, quote: &str, text: &str) -> String {
+    let mut q: String = quote
+        .chars()
+        .map(|c| match c {
+            '*' | '_' | '\\' => ' ',
+            '"' => '\'',
+            c => c,
+        })
+        .collect();
+    loop {
+        let full = format!("*Reply to @{name} \"{q}\"*\n{text}");
+        if full.chars().count() <= kordus_api::MESSAGE_MAX {
+            return full;
+        }
+        if q.is_empty() {
+            // No room for the reply line: send the message as it is.
+            return text.to_owned();
+        }
+        let n = q.chars().count().saturating_sub(8);
+        q = q.chars().take(n).collect::<String>();
+        if n > 0 {
+            q.push_str("...");
+        }
+    }
+}
