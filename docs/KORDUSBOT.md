@@ -2,7 +2,7 @@
 
 Mini-games for Kordus chat (formerly KordusBot). Prefix: `kb!`.
 
-He plays in **factory floor** only. A command anywhere else gets: "For the sake of keeping chats clear please refrain from using the bot anywhere else than factory floor. Keep the chats clean. I will not work here." (at most once per room every 20 s).
+He plays in **robots** only. A command anywhere else gets: "For the sake of keeping chats clear please refrain from using the bot anywhere else than robots. Keep the chats clean. I will not work here." (at most once per room every 20 s).
 On start he renames the bot account to "John Kordus" (`--name` to change, `--name ""` to leave it).
 
 ## Start it
@@ -20,8 +20,8 @@ app's. The bot's account is not made the desktop app's default account. Use
 
 Options:
 
-- `--rooms "factory floor"`: the rooms he plays in (default: factory floor)
-- `--home "factory floor"`: the room he sits in while idle
+- `--rooms "robots"`: the rooms he plays in (default: robots)
+- `--home "robots"`: the room he sits in while idle
 - `--name "John Kordus"`: the name he gives the bot account
 - `--min-interval 1500`: minimum milliseconds between its messages (at least 1000)
 - `--server https://…`: use a custom Kordus server

@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 #[command(name = "kordusbot", version, about = "John Kordus: mini-games for Kordus chat (prefix kb!)")]
 struct Args {
     /// Only play in these rooms (names or ids, comma separated). Commands anywhere else get a short "not here" answer.
-    #[arg(long, value_delimiter = ',', default_value = "factory floor")]
+    #[arg(long, value_delimiter = ',', default_value = "robots")]
     rooms: Vec<String>,
     /// Room the bot sits in while idle.
-    #[arg(long, default_value = "factory floor")]
+    #[arg(long, default_value = "robots")]
     home: String,
     /// Display name the bot account is given on start (empty: leave it).
     #[arg(long, default_value = "John Kordus")]
@@ -189,6 +189,7 @@ async fn run(args: &Args) -> Result<(), String> {
         c.handle.send(Command::RoomChange(h));
     }
     c.handle.send(Command::Status(Presence::Online));
+    let home_name = home.map(|h| room_name(&c, h)).unwrap_or_else(|| args.home.clone());
     let names: Vec<String> = c.rooms.iter().filter(|r| allowed.as_ref().is_none_or(|a| a.contains(&r.id))).map(|r| r.name.clone()).collect();
     println!("Connected. Playing in: {}. Ctrl+C to stop.", names.join(", "));
 
@@ -239,7 +240,7 @@ async fn run(args: &Args) -> Result<(), String> {
                             // Once per room every 20 s, so the warning can't be used to spam.
                             if is_cmd && warned.get(&m.room).is_none_or(|t| t.elapsed() > Duration::from_secs(20)) && outbox.len() < 12 {
                                 warned.insert(m.room, Instant::now());
-                                outbox.push_back((m.room, NOT_HERE.to_owned(), None));
+                                outbox.push_back((m.room, not_here(&home_name), None));
                             }
                             continue;
                         }
@@ -311,7 +312,9 @@ async fn run(args: &Args) -> Result<(), String> {
     result
 }
 
-const NOT_HERE: &str = "For the sake of keeping chats clear please refrain from using the bot anywhere else than factory floor. Keep the chats clean. I will not work here.";
+fn not_here(room: &str) -> String {
+    format!("For the sake of keeping chats clear please refrain from using the bot anywhere else than {room}. Keep the chats clean. I will not work here.")
+}
 
 /// Keyed lines go to the front of the queue (a memory code must show at once);
 /// deletes go out as soon as the line's id is known.

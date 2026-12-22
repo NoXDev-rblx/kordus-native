@@ -906,7 +906,7 @@ pub fn help(topic: Option<&str>) -> String {
         Some("casino") | Some("slots") => "🎰 CASINO · kb!slots [bet]: three reels, up to x100 · kb!coin heads [bet]: double or nothing · bets can be a number, half or all (max 5000)".into(),
         Some("games") => "🧠 GAMES · kb!trivia · kb!scramble · kb!guess (1-100) · kb!hangman · kb!memory [4-16]: remember the binary code · type answers straight into chat · kb!hint · kb!stop · just for fun: kb!roll 2d6 · kb!8ball question · kb!rps rock".into(),
         Some("versus") | Some("buckshot") | Some("duel") | Some("shoot") => "🔫 BUCKSHOT · kb!buckshot [bet]: play the dealer · kb!buckshot @name [bet]: challenge someone (kb!accept / kb!decline) · live and blank shells, counts announced · kb!shoot them: live = -1 ❤️ · kb!shoot me: blank = go again · 3 ❤️ each, 60s per move".into(),
-        _ => "🎩 JOHN KORDUS · kb!money · kb!casino · kb!games · kb!versus · prefix kb! · plays in factory floor only".into(),
+        _ => "🎩 JOHN KORDUS · kb!money · kb!casino · kb!games · kb!versus · prefix kb! · plays in robots only".into(),
     }
 }
 
