@@ -1,4 +1,4 @@
-//! KordusBot's games. Pure logic: no network, no clock, no global RNG, so it
+//! John Kordus's games. Pure logic: no network, no clock, no global RNG, so it
 //! can be tested. The bot feeds it chat lines and a clock tick; it answers
 //! with lines to post in a room.
 
@@ -88,10 +88,23 @@ enum Round {
     Scramble { word: String, ends: f64 },
     Guess { number: u32, tries: u32, ends: f64 },
     Hangman { word: String, guessed: Vec<char>, lives: u32, ends: f64 },
+    /// Shown, then hidden at `go_at`; only `user` may answer.
+    Memory { code: String, user: Uid, go_at: f64, go_sent: bool, ends: f64 },
 }
+
+/// Something other than a plain line: a line that may be deleted later, or the delete.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    SayKeyed { room: Room, text: String, key: String },
+    Delete(String),
+}
+
+/// The house player in buckshot.
+pub const DEALER: Uid = -1;
 
 #[derive(Debug, Clone)]
 struct Duel {
+    /// b is DEALER when playing against the bot.
     a: (Uid, String),
     b: (Uid, String),
     bet: i64,
@@ -101,6 +114,8 @@ struct Duel {
     shells: Vec<bool>,
     turn: usize,
     deadline: f64,
+    /// When the dealer makes its move.
+    ai_at: f64,
 }
 
 pub struct Games {
@@ -109,6 +124,8 @@ pub struct Games {
     rng: Rng,
     rounds: HashMap<Room, Round>,
     duels: HashMap<Room, Duel>,
+    /// Keyed lines and deletes for the bot to carry out after `Out`.
+    pub effects: Vec<Effect>,
 }
 
 /// Lines to post: (room, text).
@@ -116,7 +133,7 @@ pub type Out = Vec<(Room, String)>;
 
 impl Games {
     pub fn new(saved: Saved, seed: u64) -> Self {
-        Games { saved, dirty: false, rng: Rng::new(seed), rounds: HashMap::new(), duels: HashMap::new() }
+        Games { saved, dirty: false, rng: Rng::new(seed), rounds: HashMap::new(), duels: HashMap::new(), effects: Vec::new() }
     }
 
     fn player(&mut self, id: Uid, name: &str) -> &mut Player {
@@ -151,6 +168,11 @@ impl Games {
         let say = |s: String| vec![(c.room, s)];
         match cmd.as_str() {
             "" | "help" | "commands" => say(help(args.first().copied())),
+            "money" | "economy" => say(help(Some("money"))),
+            "casino" => say(help(Some("casino"))),
+            "games" => say(help(Some("games"))),
+            "versus" | "pvp" => say(help(Some("versus"))),
+            "memory" | "mem" => say(self.start_memory(c, args.first().copied())),
             "daily" => say(self.daily(c)),
             "bal" | "balance" | "coins" | "wallet" => {
                 let (id, name) = mentions.first().cloned().or_else(|| args.first().and_then(|a| self.find_player(a))).unwrap_or((c.user, c.name.clone()));
@@ -174,12 +196,12 @@ impl Games {
             },
             "hint" => say(self.hint(c)),
             "stop" | "giveup" => say(self.stop_round(c)),
-            "duel" | "shotgun" => say(self.duel(c, &args, mentions)),
+            "buckshot" | "duel" | "shotgun" => say(self.duel(c, &args, mentions)),
             "accept" => say(self.accept(c)),
             "decline" | "flee" => say(self.decline(c)),
             "shoot" => say(self.shoot(c, args.first().copied())),
             "give" | "pay" => say(self.give(c, &args, mentions)),
-            "about" => say("🤖 KordusBot: mini-games for Kordus. Runs on Kordus Native's kordus-cli. kb!help for commands.".into()),
+            "about" => say("🎩 John Kordus: mini-games for Kordus, runs on Kordus Native's kordus-cli. kb!help for commands.".into()),
             _ => say(format!("Unknown command kb!{cmd}. Try kb!help.")),
         }
     }
@@ -195,13 +217,39 @@ impl Games {
                 Round::Scramble { word, .. } => format!("⏰ Time's up! The word was {}.", word.to_uppercase()),
                 Round::Guess { number, .. } => format!("⏰ Nobody got it. The number was {number}."),
                 Round::Hangman { word, .. } => format!("⏰ Hangman timed out. The word was {}.", word.to_uppercase()),
+                Round::Memory { code, .. } => format!("⏰ Too slow! The code was {code}."),
             }));
+        }
+        // Memory: hide the code and say GO.
+        let mut go: Vec<Room> = Vec::new();
+        for (room, r) in self.rounds.iter_mut() {
+            if let Round::Memory { go_at, go_sent, .. } = r {
+                if !*go_sent && now >= *go_at {
+                    *go_sent = true;
+                    go.push(*room);
+                }
+            }
+        }
+        for room in go {
+            self.effects.push(Effect::Delete(memory_key(room)));
+            out.push((room, "GO".to_owned()));
+        }
+        // The dealer's moves.
+        let ai: Vec<Room> = self.duels.iter().filter(|(_, d)| d.accepted && d.b.0 == DEALER && d.turn == 1 && now >= d.ai_at).map(|(k, _)| *k).collect();
+        for room in ai {
+            let d = &self.duels[&room];
+            let live = d.shells.iter().filter(|s| **s).count();
+            let blank = d.shells.len() - live;
+            // Counts are public (announced at each load), so this is fair play.
+            let at_self = d.shells.is_empty() && self.rng.below(2) == 0 || blank > live;
+            let line = self.fire(room, 1, at_self, now);
+            out.push((room, format!("🎩 The dealer aims at {}. {line}", if at_self { "himself" } else { "you" })));
         }
         let ended: Vec<Room> = self.duels.iter().filter(|(_, d)| now > d.deadline).map(|(k, _)| *k).collect();
         for room in ended {
             let d = self.duels.remove(&room).unwrap();
             if !d.accepted {
-                out.push((room, format!("{} didn't answer the duel. Challenge withdrawn.", d.b.1)));
+                out.push((room, format!("{} didn't answer the buckshot challenge. Withdrawn.", d.b.1)));
             } else {
                 let (loser, winner) = if d.turn == 0 { (&d.a, &d.b) } else { (&d.b, &d.a) };
                 let msg = self.finish_duel(&d, winner.clone(), loser.clone());
@@ -385,7 +433,7 @@ impl Games {
                 let bal = self.pay(c.user, &c.name, 5);
                 format!("{} wins +5 coins ({bal}).", c.name)
             }
-            _ => "KordusBot wins!".to_owned(),
+            _ => "John Kordus wins!".to_owned(),
         };
         format!("{} {} vs {} {}: {result}", M[me].1, M[me].0, M[bot].0, M[bot].1)
     }
@@ -436,6 +484,7 @@ impl Games {
                 Round::Scramble { .. } => "a scramble",
                 Round::Guess { .. } => "a number guess",
                 Round::Hangman { .. } => "hangman",
+                Round::Memory { .. } => "a memory round",
             };
             format!("There's already {what} going on here. Answer it, or kb!stop.")
         })
@@ -487,6 +536,23 @@ impl Games {
         format!("🪢 HANGMAN: {shown}  (type a letter or the whole word, 6 lives)")
     }
 
+    /// Machine-party style: remember a binary code, it disappears, type it back.
+    fn start_memory(&mut self, c: &Ctx, arg: Option<&str>) -> String {
+        if let Some(b) = self.busy(c.room) {
+            return b;
+        }
+        let len = arg.and_then(|a| a.parse::<usize>().ok()).unwrap_or(6);
+        if !(4..=16).contains(&len) {
+            return "Use kb!memory or kb!memory 8 (4 to 16 digits).".into();
+        }
+        let code: String = (0..len).map(|_| if self.rng.below(2) == 0 { '0' } else { '1' }).collect();
+        // Longer codes stay up a little longer.
+        let show = 2.5 + len as f64 * 0.25;
+        self.rounds.insert(c.room, Round::Memory { code: code.clone(), user: c.user, go_at: c.now + show, go_sent: false, ends: c.now + show + 20.0 });
+        self.effects.push(Effect::SayKeyed { room: c.room, text: format!("REMEMBER: {code}"), key: memory_key(c.room) });
+        String::new()
+    }
+
     fn hint(&mut self, c: &Ctx) -> String {
         match self.rounds.get(&c.room) {
             Some(Round::Trivia { answers, .. }) => {
@@ -496,6 +562,7 @@ impl Games {
             Some(Round::Scramble { word, .. }) => format!("💡 Starts with {}.", word.chars().next().unwrap_or('?').to_ascii_uppercase()),
             Some(Round::Guess { number, .. }) => format!("💡 It's {}.", if number % 2 == 0 { "even" } else { "odd" }),
             Some(Round::Hangman { .. }) => "💡 Vowels are a good start.".into(),
+            Some(Round::Memory { .. }) => "💡 No hints. That's the point.".into(),
             None => "Nothing to hint at. Start one: kb!trivia, kb!scramble, kb!guess, kb!hangman".into(),
         }
     }
@@ -505,6 +572,12 @@ impl Games {
             Some(Round::Trivia { answers, .. }) => format!("Stopped. The answer was {}.", answers[0]),
             Some(Round::Scramble { word, .. }) | Some(Round::Hangman { word, .. }) => format!("Stopped. The word was {}.", word.to_uppercase()),
             Some(Round::Guess { number, .. }) => format!("Stopped. The number was {number}."),
+            Some(Round::Memory { code, go_sent, .. }) => {
+                if !go_sent {
+                    self.effects.push(Effect::Delete(memory_key(c.room)));
+                }
+                format!("Stopped. The code was {code}.")
+            }
             None => "Nothing is running here.".into(),
         }
     }
@@ -518,6 +591,24 @@ impl Games {
         }
         let say = |s: String| vec![(c.room, s)];
         match round {
+            Round::Memory { code, user, go_sent, .. } => {
+                let typed: String = text.trim().chars().filter(|ch| !ch.is_whitespace()).collect();
+                if *user != c.user || !typed.chars().all(|ch| ch == '0' || ch == '1') || typed.is_empty() {
+                    return Vec::new();
+                }
+                if !*go_sent {
+                    return say(format!("Wait for GO, {}.", c.name));
+                }
+                let code = code.clone();
+                self.rounds.remove(&c.room);
+                if typed == code {
+                    let prize = 6 * code.len() as i64;
+                    self.win(c, prize);
+                    let bal = self.player(c.user, &c.name).coins;
+                    return say(format!("✅ {} remembered {code}! +{prize} coins ({bal})", c.name));
+                }
+                return say(format!("❌ Wrong, {}. It was {code}, you typed {typed}.", c.name));
+            }
             Round::Trivia { answers, shown, .. } => {
                 if answers.iter().any(|a| normalize(a) == guess) {
                     let a = answers[0].clone();
@@ -606,16 +697,14 @@ impl Games {
         (shells, live, n - live)
     }
 
+    /// kb!buckshot [@name] [bet]: against a player, or the dealer when nobody is named.
     fn duel(&mut self, c: &Ctx, args: &[&str], mentions: &[(Uid, String)]) -> String {
         if let Some(d) = self.duels.get(&c.room) {
-            return format!("A duel between {} and {} is already on here.", d.a.1, d.b.1);
+            return format!("{} vs {} is already at the table. Wait for it to end.", d.a.1, d.b.1);
         }
         let target = mentions.first().cloned().or_else(|| args.first().filter(|a| a.parse::<i64>().is_err()).and_then(|a| self.find_player(a)));
-        let Some(b) = target else {
-            return "Challenge someone: kb!duel @name [bet]".into();
-        };
-        if b.0 == c.user {
-            return "You can't duel yourself. Well, you can, but not here.".into();
+        if args.first().is_some_and(|a| a.parse::<i64>().is_err()) && target.is_none() {
+            return format!("I don't know {}. Ping them, or leave the name out to play the dealer.", args[0]);
         }
         let bet = args.iter().find_map(|a| a.parse::<i64>().ok()).unwrap_or(0);
         if bet < 0 || bet > MAX_BET {
@@ -625,32 +714,41 @@ impl Games {
         if bet > have {
             return format!("You only have {have} coins.");
         }
-        self.duels.insert(
-            c.room,
-            Duel { a: (c.user, c.name.clone()), b: b.clone(), bet, accepted: false, hp: [3, 3], shells: Vec::new(), turn: 0, deadline: c.now + 60.0 },
-        );
-        format!(
-            "🔫 {} challenges @{} to a shotgun duel{}! kb!accept or kb!decline (60s)",
-            c.name,
-            b.1,
-            if bet > 0 { format!(" for {bet} coins") } else { String::new() }
-        )
+        match target {
+            Some(b) if b.0 == c.user => "You can't play yourself. Leave the name out to play the dealer.".into(),
+            Some(b) => {
+                self.duels.insert(c.room, Duel { a: (c.user, c.name.clone()), b: b.clone(), bet, accepted: false, hp: [3, 3], shells: Vec::new(), turn: 0, deadline: c.now + 60.0, ai_at: 0.0 });
+                format!("🔫 {} challenges @{} to buckshot{}! kb!accept or kb!decline (60s)", c.name, b.1, if bet > 0 { format!(" for {bet} coins") } else { String::new() })
+            }
+            None => {
+                let (shells, live, blank) = self.load();
+                self.duels.insert(
+                    c.room,
+                    Duel { a: (c.user, c.name.clone()), b: (DEALER, "the dealer".into()), bet, accepted: true, hp: [3, 3], shells, turn: 0, deadline: c.now + 60.0, ai_at: 0.0 },
+                );
+                format!(
+                    "🎩 {} sits down with the dealer{}. 3 ❤️ each. {live} live, {blank} blank, in a random order. Your move: kb!shoot me or kb!shoot them",
+                    c.name,
+                    if bet > 0 { format!(" for {bet} coins") } else { String::new() }
+                )
+            }
+        }
     }
 
     fn accept(&mut self, c: &Ctx) -> String {
         let Some(d) = self.duels.get(&c.room).cloned() else { return "Nobody challenged you here.".into() };
         if d.accepted || d.b.0 != c.user {
-            return "That duel isn't yours to accept.".into();
+            return "That challenge isn't yours to accept.".into();
         }
         let have = self.player(c.user, &c.name).coins;
         if d.bet > have {
             self.duels.remove(&c.room);
-            return format!("{} can't cover the {} coin bet. Duel off.", c.name, d.bet);
+            return format!("{} can't cover the {} coin bet. Called off.", c.name, d.bet);
         }
         let a_have = self.player(d.a.0, &d.a.1).coins;
         if d.bet > a_have {
             self.duels.remove(&c.room);
-            return format!("{} can't cover the bet any more. Duel off.", d.a.1);
+            return format!("{} can't cover the bet any more. Called off.", d.a.1);
         }
         let (shells, live, blank) = self.load();
         let first = self.rng.below(2) as usize;
@@ -660,92 +758,115 @@ impl Games {
         d.turn = first;
         d.deadline = c.now + 60.0;
         let who = if first == 0 { d.a.1.clone() } else { d.b.1.clone() };
-        format!("🔫 Duel on! 3 ❤️ each. The shotgun holds {live} live and {blank} blank shells, in a random order. {who} goes first: kb!shoot me or kb!shoot them")
+        format!("🔫 Buckshot! 3 ❤️ each. {live} live, {blank} blank, in a random order. {who} goes first: kb!shoot me or kb!shoot them")
     }
 
     fn decline(&mut self, c: &Ctx) -> String {
         match self.duels.get(&c.room) {
             Some(d) if !d.accepted && (d.b.0 == c.user || d.a.0 == c.user) => {
                 let d = self.duels.remove(&c.room).unwrap();
-                format!("🏳️ {} backs out of the duel with {}.", c.name, if d.a.0 == c.user { d.b.1 } else { d.a.1 })
+                format!("🏳️ {} backs out of buckshot with {}.", c.name, if d.a.0 == c.user { d.b.1 } else { d.a.1 })
             }
             Some(d) if d.accepted && (d.b.0 == c.user || d.a.0 == c.user) => {
                 let d = self.duels.remove(&c.room).unwrap();
                 let (winner, loser) = if d.a.0 == c.user { (d.b.clone(), d.a.clone()) } else { (d.a.clone(), d.b.clone()) };
                 let msg = self.finish_duel(&d, winner, loser);
-                format!("🏳️ {} flees! {msg}", c.name)
+                format!("🏳️ {} gets up from the table. {msg}", c.name)
             }
-            _ => "You're not in a duel here.".into(),
+            _ => "You're not playing buckshot here.".into(),
         }
     }
 
     fn shoot(&mut self, c: &Ctx, arg: Option<&str>) -> String {
-        let Some(d) = self.duels.get(&c.room) else { return "No duel here. Start one: kb!duel @name".into() };
+        let Some(d) = self.duels.get(&c.room) else { return "Nobody is playing. Start: kb!buckshot (dealer) or kb!buckshot @name".into() };
         if !d.accepted {
-            return "The duel hasn't been accepted yet.".into();
+            return "The challenge hasn't been accepted yet.".into();
         }
-        let me = if d.a.0 == c.user { 0 } else if d.b.0 == c.user { 1 } else { return "You're not in this duel.".into() };
+        let me = if d.a.0 == c.user { 0 } else if d.b.0 == c.user { 1 } else { return "You're not at this table.".into() };
         if d.turn != me {
             return format!("It's {}'s turn.", if d.turn == 0 { &d.a.1 } else { &d.b.1 });
         }
         let at_self = match arg.map(|a| a.to_lowercase()) {
             Some(a) if ["me", "self", "myself"].contains(&a.as_str()) => true,
-            Some(a) if ["them", "you", "him", "her", "other", "opponent"].contains(&a.as_str()) || a.starts_with('@') => false,
+            Some(a) if ["them", "you", "him", "her", "other", "opponent", "dealer"].contains(&a.as_str()) || a.starts_with('@') => false,
             _ => return "kb!shoot me (a blank keeps your turn) or kb!shoot them".into(),
         };
-        let reload = d.shells.is_empty();
+        self.fire(c.room, me, at_self, c.now)
+    }
+
+    /// One shot by player `me` (0 = a, 1 = b). Ends the game when someone hits 0 ❤️.
+    fn fire(&mut self, room: Room, me: usize, at_self: bool, now: f64) -> String {
+        let reload = self.duels.get(&room).is_some_and(|d| d.shells.is_empty());
         let (fresh, live_n, blank_n) = if reload { self.load() } else { (Vec::new(), 0, 0) };
-        let d = self.duels.get_mut(&c.room).unwrap();
-        let mut prefix = String::new();
+        let Some(d) = self.duels.get_mut(&room) else { return String::new() };
+        let mut line = String::new();
         if reload {
             d.shells = fresh;
-            prefix = format!("🔄 Reload: {live_n} live, {blank_n} blank. ");
+            line = format!("🔄 Reload: {live_n} live, {blank_n} blank. ");
         }
         let live = d.shells.pop().unwrap_or(true);
         let target = if at_self { me } else { 1 - me };
         let names = [d.a.1.clone(), d.b.1.clone()];
-        let mut line = prefix;
         if live {
             d.hp[target] = d.hp[target].saturating_sub(1);
-            line.push_str(&format!("💥 LIVE! {} {} {}. ", names[me], if at_self { "shoots themself and loses" } else { "hits" }, if at_self { "a ❤️".to_owned() } else { format!("{} (-1 ❤️)", names[target]) }));
+            if at_self {
+                line.push_str(&format!("💥 LIVE! {} loses a ❤️. ", names[me]));
+            } else {
+                line.push_str(&format!("💥 LIVE! {} hits {} (-1 ❤️). ", names[me], names[target]));
+            }
         } else {
-            line.push_str(&format!("*click* blank. {}", if at_self { "Brave. " } else { "" }));
+            line.push_str(if at_self { "*click* blank. Goes again. " } else { "*click* blank. " });
         }
         // A blank at yourself keeps the turn; everything else passes it.
         if live || !at_self {
             d.turn = 1 - me;
         }
-        d.deadline = c.now + 60.0;
+        d.deadline = now + 60.0;
+        d.ai_at = now + 3.0;
         if d.hp[target] == 0 {
-            let d = self.duels.remove(&c.room).unwrap();
+            let d = self.duels.remove(&room).unwrap();
             let (winner, loser) = (if target == 0 { d.b.clone() } else { d.a.clone() }, if target == 0 { d.a.clone() } else { d.b.clone() });
             let msg = self.finish_duel(&d, winner, loser);
             return format!("{line}{msg}");
         }
         let left = d.shells.len();
+        let lives = d.shells.iter().filter(|s| **s).count();
         let hp = format!("{} {} · {} {}", names[0], "❤️".repeat(d.hp[0] as usize), names[1], "❤️".repeat(d.hp[1] as usize));
         let next = &names[d.turn];
-        format!("{line}{hp}. {left} shell{} left. {next}'s turn.", if left == 1 { "" } else { "s" })
+        let shells = if left == 0 { "Empty, reload next.".to_owned() } else { format!("{left} left ({lives} live).") };
+        format!("{line}{hp}. {shells} {next}'s turn.")
     }
 
     fn finish_duel(&mut self, d: &Duel, winner: (Uid, String), loser: (Uid, String)) -> String {
-        self.player(winner.0, &winner.1).wins += 1;
         self.dirty = true;
-        if d.bet > 0 {
-            let lost = self.player(loser.0, &loser.1).coins.min(d.bet);
-            self.pay(loser.0, &loser.1, -lost);
-            self.pay(winner.0, &winner.1, lost);
-            format!("🏆 {} wins the duel and takes {lost} coins from {}!", winner.1, loser.1)
-        } else {
-            format!("🏆 {} wins the duel!", winner.1)
+        if winner.0 != DEALER {
+            self.player(winner.0, &winner.1).wins += 1;
         }
+        if d.bet == 0 {
+            return format!("🏆 {} wins buckshot!", winner.1);
+        }
+        if loser.0 == DEALER {
+            let bal = self.pay(winner.0, &winner.1, d.bet);
+            return format!("🏆 {} beats the dealer and wins {} coins ({bal})!", winner.1, d.bet);
+        }
+        let lost = self.player(loser.0, &loser.1).coins.min(d.bet);
+        self.pay(loser.0, &loser.1, -lost);
+        if winner.0 == DEALER {
+            return format!("🎩 The dealer wins and keeps {lost} of {}'s coins.", loser.1);
+        }
+        self.pay(winner.0, &winner.1, lost);
+        format!("🏆 {} wins buckshot and takes {lost} coins from {}!", winner.1, loser.1)
     }
 }
 
 fn round_end(r: &Round) -> f64 {
     match r {
-        Round::Trivia { ends, .. } | Round::Scramble { ends, .. } | Round::Guess { ends, .. } | Round::Hangman { ends, .. } => *ends,
+        Round::Trivia { ends, .. } | Round::Scramble { ends, .. } | Round::Guess { ends, .. } | Round::Hangman { ends, .. } | Round::Memory { ends, .. } => *ends,
     }
+}
+
+pub fn memory_key(room: Room) -> String {
+    format!("memory:{room}")
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
@@ -773,9 +894,11 @@ fn dur(secs: f64) -> String {
 
 pub fn help(topic: Option<&str>) -> String {
     match topic.map(|t| t.trim_start_matches(PREFIX).to_lowercase()).as_deref() {
-        Some("duel") | Some("shoot") | Some("shotgun") => "🔫 kb!duel @name [bet]: the shotgun holds live and blank shells in a random order (you're told how many of each). On your turn, kb!shoot them (live: -1 ❤️, then their turn) or kb!shoot me (blank: you go again; live: you lose a ❤️). First to 0 ❤️ loses. kb!decline to flee.".into(),
-        Some("money") | Some("coins") | Some("daily") => "💰 kb!daily (150 every 20h) · kb!bal [@name] · kb!top · kb!give @name 50 · earn with kb!fish, trivia and the word games".into(),
-        _ => "🤖 KordusBot · 💰 kb!daily kb!bal kb!top kb!give · 🎰 kb!slots [bet] kb!coin heads [bet] · 🎲 kb!roll 2d6 kb!8ball kb!rps rock kb!fish · 🧠 kb!trivia kb!scramble kb!guess kb!hangman (kb!hint, kb!stop) · 🔫 kb!duel @name [bet] (kb!help duel)".into(),
+        Some("money") | Some("coins") | Some("daily") => "💰 MONEY · kb!daily: 150 coins every 20h · kb!bal [@name]: balance · kb!top: richest players · kb!give @name 50: gift coins · kb!fish: free catch every 45s".into(),
+        Some("casino") | Some("slots") => "🎰 CASINO · kb!slots [bet]: three reels, up to x100 · kb!coin heads [bet]: double or nothing · bets can be a number, half or all (max 5000)".into(),
+        Some("games") => "🧠 GAMES · kb!trivia · kb!scramble · kb!guess (1-100) · kb!hangman · kb!memory [4-16]: remember the binary code · type answers straight into chat · kb!hint · kb!stop · just for fun: kb!roll 2d6 · kb!8ball question · kb!rps rock".into(),
+        Some("versus") | Some("buckshot") | Some("duel") | Some("shoot") => "🔫 BUCKSHOT · kb!buckshot [bet]: play the dealer · kb!buckshot @name [bet]: challenge someone (kb!accept / kb!decline) · live and blank shells, counts announced · kb!shoot them: live = -1 ❤️ · kb!shoot me: blank = go again · 3 ❤️ each, 60s per move".into(),
+        _ => "🎩 JOHN KORDUS · kb!money · kb!casino · kb!games · kb!versus · prefix kb! · plays in factory floor only".into(),
     }
 }
 
@@ -849,7 +972,7 @@ mod tests {
         assert!(g.on_message(&ctx(1, "a", 0.0), "hello there", &[]).is_empty());
         let out = g.on_message(&ctx(1, "a", 0.0), "KB!nope", &[]);
         assert!(out[0].1.contains("Unknown command"));
-        assert!(g.on_message(&ctx(1, "a", 0.0), "kb!help", &[])[0].1.contains("kb!daily"));
+        assert!(g.on_message(&ctx(1, "a", 0.0), "kb!help", &[])[0].1.contains("kb!money"));
     }
 
     #[test]
@@ -918,7 +1041,7 @@ mod tests {
         let me = [(2, "bob".to_owned())];
         assert!(g.on_message(&ctx(1, "alice", 0.0), "kb!duel %mention% 50", &me)[0].1.contains("challenges @bob"));
         assert!(g.on_message(&ctx(3, "eve", 1.0), "kb!accept", &[])[0].1.contains("isn't yours"));
-        assert!(g.on_message(&ctx(2, "bob", 1.0), "kb!accept", &[])[0].1.contains("Duel on"));
+        assert!(g.on_message(&ctx(2, "bob", 1.0), "kb!accept", &[])[0].1.contains("Buckshot!"));
         let mut t = 2.0;
         let mut last = String::new();
         for _ in 0..200 {
@@ -928,7 +1051,7 @@ mod tests {
             t += 1.0;
         }
         assert!(g.duels.is_empty(), "duel should end");
-        assert!(last.contains("wins the duel"));
+        assert!(last.contains("wins buckshot"));
         let total = g.saved.players[&1].coins + g.saved.players[&2].coins;
         assert_eq!(total, 2 * START_COINS, "the bet only moves coins");
     }
@@ -938,7 +1061,59 @@ mod tests {
         let mut g = g();
         let me = [(2, "bob".to_owned())];
         g.on_message(&ctx(1, "alice", 0.0), "kb!duel @bob", &me);
-        assert!(g.tick(61.0)[0].1.contains("withdrawn"));
+        assert!(g.tick(61.0)[0].1.contains("Withdrawn"));
+    }
+
+    #[test]
+    fn buckshot_against_the_dealer() {
+        for seed in 1..40 {
+            let mut g = Games::new(Saved::default(), seed);
+            let out = g.on_message(&ctx(1, "alice", 0.0), "kb!buckshot 20", &[]);
+            assert!(out[0].1.contains("sits down with the dealer"), "{}", out[0].1);
+            let mut t = 1.0;
+            for _ in 0..300 {
+                let Some(d) = g.duels.get(&30) else { break };
+                if d.turn == 0 {
+                    let shot = if d.shells.iter().filter(|s| !**s).count() > d.shells.iter().filter(|s| **s).count() { "kb!shoot me" } else { "kb!shoot them" };
+                    g.on_message(&ctx(1, "alice", t), shot, &[]);
+                } else {
+                    let out = g.tick(t + 5.0);
+                    assert!(out.iter().any(|l| l.1.contains("dealer aims")));
+                }
+                t += 10.0;
+            }
+            assert!(g.duels.is_empty());
+            let coins = g.saved.players[&1].coins;
+            assert!(coins == START_COINS + 20 || coins == START_COINS - 20, "{coins}");
+            assert!(!g.saved.players.contains_key(&DEALER));
+        }
+    }
+
+    #[test]
+    fn memory_round() {
+        let mut g = g();
+        let out = g.on_message(&ctx(1, "a", 0.0), "kb!memory", &[]);
+        assert!(out.iter().all(|l| l.1.is_empty()));
+        let Some(Effect::SayKeyed { text, key, .. }) = g.effects.pop() else { panic!() };
+        let code = text.strip_prefix("REMEMBER: ").unwrap().to_owned();
+        assert_eq!(code.len(), 6);
+        assert!(g.on_message(&ctx(1, "a", 1.0), &code, &[])[0].1.contains("Wait for GO"));
+        assert!(g.tick(1.0).is_empty());
+        let go = g.tick(10.0);
+        assert_eq!(go[0].1, "GO");
+        assert_eq!(g.effects.pop(), Some(Effect::Delete(key)));
+        assert!(g.on_message(&ctx(2, "b", 11.0), &code, &[]).is_empty(), "only the starter answers");
+        assert!(g.on_message(&ctx(1, "a", 11.0), &code, &[])[0].1.contains("remembered"));
+        g.on_message(&ctx(1, "a", 20.0), "kb!memory 8", &[]);
+        g.tick(30.0);
+        assert!(g.on_message(&ctx(1, "a", 31.0), "0", &[])[0].1.contains("Wrong") || g.rounds.is_empty());
+    }
+
+    #[test]
+    fn help_is_split() {
+        for t in [None, Some("money"), Some("casino"), Some("games"), Some("versus")] {
+            assert!(help(t).chars().count() <= 400, "{t:?}");
+        }
     }
 
     #[test]
@@ -953,7 +1128,6 @@ mod tests {
 
     #[test]
     fn replies_fit_in_a_message() {
-        assert!(help(None).chars().count() <= 400);
-        assert!(help(Some("duel")).chars().count() <= 400);
+        assert!(help(None).contains("kb!versus"));
     }
 }

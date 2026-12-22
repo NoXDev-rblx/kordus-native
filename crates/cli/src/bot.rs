@@ -1,4 +1,4 @@
-//! KordusBot: mini-games for Kordus chat, prefix `kb!`.
+//! John Kordus (formerly KordusBot): mini-games for Kordus chat, prefix `kb!`.
 //!
 //! Run it in a terminal. The first time (or when the session expires) it shows
 //! a Steam QR code: scan it with the Steam app signed in to the account that
@@ -19,14 +19,17 @@ use kordus_api::{Message, MessageType, Presence, Role, RoomId, UserId, MESSAGE_M
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
-#[command(name = "kordusbot", version, about = "KordusBot: mini-games for Kordus chat (prefix kb!)")]
+#[command(name = "kordusbot", version, about = "John Kordus: mini-games for Kordus chat (prefix kb!)")]
 struct Args {
-    /// Only play in these rooms (names or ids, comma separated). Default: every room the bot can write in.
-    #[arg(long, value_delimiter = ',')]
+    /// Only play in these rooms (names or ids, comma separated). Commands anywhere else get a short "not here" answer.
+    #[arg(long, value_delimiter = ',', default_value = "factory floor")]
     rooms: Vec<String>,
     /// Room the bot sits in while idle.
-    #[arg(long, default_value = "hall")]
+    #[arg(long, default_value = "factory floor")]
     home: String,
+    /// Display name the bot account is given on start (empty: leave it).
+    #[arg(long, default_value = "John Kordus")]
+    name: String,
     /// Forget the bot's account and scan a new QR code.
     #[arg(long)]
     relogin: bool,
@@ -123,7 +126,7 @@ async fn main() {
         eprintln!("{e}");
         return;
     }
-    println!("KordusBot {} · prefix kb! · {}", env!("CARGO_PKG_VERSION"), kordus_api::server().host);
+    println!("John Kordus {} · prefix kb! · {}", env!("CARGO_PKG_VERSION"), kordus_api::server().host);
     loop {
         match run(&args).await {
             Ok(()) => break,
@@ -155,7 +158,7 @@ async fn ensure_account(args: &Args) -> Result<UserId, String> {
     let (id, name) = login_as(false).await?;
     cfg.account = Some(id);
     save(&config_path(), &cfg);
-    println!("KordusBot will play as {name}. (kordusbot --relogin to change it.)");
+    println!("The bot will play as {name}. (kordusbot --relogin to change it.)");
     Ok(id)
 }
 
@@ -163,7 +166,24 @@ async fn run(args: &Args) -> Result<(), String> {
     let account = ensure_account(args).await?;
     let (mut c, _early) = connect(Some(&account.to_string())).await?;
     let allowed: Option<Vec<RoomId>> = if args.rooms.is_empty() { None } else { Some(args.rooms.iter().map(|r| find_room(&c.rooms, r)).collect::<Result<_, _>>()?) };
-    let home = find_room(&c.rooms, &args.home).ok().or_else(|| c.rooms.iter().find(|r| r.minrole == Role::User).map(|r| r.id));
+    let home = find_room(&c.rooms, &args.home).ok().or_else(|| allowed.as_ref().and_then(|a| a.first().copied())).or_else(|| c.rooms.iter().find(|r| r.minrole == Role::User).map(|r| r.id));
+    let wanted = args.name.trim();
+    if !wanted.is_empty() {
+        let current_name = store().ok().and_then(|st| pick_account(&st, Some(&account.to_string())).ok()).map(|a| a.name).unwrap_or_default();
+        if current_name != wanted {
+            if wanted.chars().count() > kordus_api::NAME_MAX {
+                return Err(format!("--name is limited to {} characters", kordus_api::NAME_MAX));
+            }
+            println!("Renaming the bot account from {current_name} to {wanted}.");
+            c.handle.send(Command::Update(kordus_api::socket::ProfileField::Name, wanted.to_owned()));
+            if let Ok(st) = store() {
+                if let Ok(mut rec) = pick_account(&st, Some(&account.to_string())) {
+                    rec.name = wanted.to_owned();
+                    let _ = st.upsert_account(&rec);
+                }
+            }
+        }
+    }
     let mut current = home;
     if let Some(h) = home {
         c.handle.send(Command::RoomChange(h));
@@ -175,7 +195,13 @@ async fn run(args: &Args) -> Result<(), String> {
     let started = now();
     let seed = (started * 1000.0) as u64 ^ (account as u64).rotate_left(17);
     let mut games = Games::new(load::<Saved>(&data_path()), seed);
-    let mut outbox: std::collections::VecDeque<(RoomId, String)> = Default::default();
+    // (room, text, key for a line that may be deleted later)
+    let mut outbox: std::collections::VecDeque<(RoomId, String, Option<String>)> = Default::default();
+    let mut sent_keys: std::collections::HashMap<String, kordus_api::MessageId> = Default::default();
+    let mut pending_keys: std::collections::HashMap<String, String> = Default::default();
+    let mut delete_later: std::collections::HashSet<String> = Default::default();
+    let mut warned: std::collections::HashMap<RoomId, Instant> = Default::default();
+    let mut serial: u64 = 0;
     let gap = Duration::from_millis(args.min_interval.max(1000));
     let mut last_send = Instant::now() - gap;
     let mut last_save = Instant::now();
@@ -192,16 +218,31 @@ async fn run(args: &Args) -> Result<(), String> {
                 match ev {
                     Event::Rooms(r) => c.rooms = r,
                     Event::Message(m) => {
+                        // Our own keyed lines come back with their id.
+                        if let (Some(p), Some(id)) = (m.resolve.as_deref(), m.id) {
+                            if let Some(key) = pending_keys.remove(p) {
+                                if delete_later.remove(&key) {
+                                    c.handle.send(Command::Delete(id));
+                                } else {
+                                    sent_keys.insert(key, id);
+                                }
+                            }
+                        }
                         let Some(u) = m.user.as_ref() else { continue };
                         let (Some(uid), Some(name)) = (u.id, u.name.clone()) else { continue };
                         if m.kind != MessageType::User || uid == c.me || m.created.is_some_and(|t| t < started - 5.0) {
                             continue;
                         }
-                        if allowed.as_ref().is_some_and(|a| !a.contains(&m.room)) {
-                            continue;
-                        }
                         let (text, mentions) = expand(&m);
                         let is_cmd = text.trim_start().get(..3).is_some_and(|p| p.eq_ignore_ascii_case(games::PREFIX));
+                        if allowed.as_ref().is_some_and(|a| !a.contains(&m.room)) {
+                            // Once per room every 20 s, so the warning can't be used to spam.
+                            if is_cmd && warned.get(&m.room).is_none_or(|t| t.elapsed() > Duration::from_secs(20)) && outbox.len() < 12 {
+                                warned.insert(m.room, Instant::now());
+                                outbox.push_back((m.room, NOT_HERE.to_owned(), None));
+                            }
+                            continue;
+                        }
                         if is_cmd {
                             // One command per user every 2 s.
                             if cooldown.get(&uid).is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -211,11 +252,12 @@ async fn run(args: &Args) -> Result<(), String> {
                             println!("[{}] {name}: {}", room_name(&c, m.room), text.trim());
                         }
                         let ctx = Ctx { room: m.room, user: uid, name, now: now() };
-                        for line in games.on_message(&ctx, &text, &mentions) {
-                            if outbox.len() < 12 {
-                                outbox.push_back(line);
+                        for (room, line) in games.on_message(&ctx, &text, &mentions) {
+                            if outbox.len() < 12 && !line.is_empty() {
+                                outbox.push_back((room, line, None));
                             }
                         }
+                        apply_effects(&mut games, &mut outbox, &mut sent_keys, &mut delete_later, &c);
                     }
                     Event::Rejected(r) => break Err(format!("the server refused the bot: {r}")),
                     Event::Stopped => break Err("connection stopped".into()),
@@ -227,18 +269,32 @@ async fn run(args: &Args) -> Result<(), String> {
                 }
             }
             _ = tick.tick() => {
-                for line in games.tick(now()) {
-                    outbox.push_back(line);
+                for (room, line) in games.tick(now()) {
+                    if !line.is_empty() {
+                        outbox.push_back((room, line, None));
+                    }
                 }
+                apply_effects(&mut games, &mut outbox, &mut sent_keys, &mut delete_later, &c);
                 if last_send.elapsed() >= gap {
-                    if let Some((room, text)) = outbox.pop_front() {
+                    if let Some((room, text, key)) = outbox.pop_front() {
                         if current != Some(room) {
                             c.handle.send(Command::RoomChange(room));
                             current = Some(room);
                         }
-                        println!("[{}] KordusBot: {text}", room_name(&c, room));
-                        c.handle.send(Command::Chat { room, message: clip(text), pending: None });
+                        println!("[{}] John Kordus: {text}", room_name(&c, room));
+                        let pending = key.map(|k| {
+                            serial += 1;
+                            let p = format!("jk{serial}");
+                            pending_keys.insert(p.clone(), k);
+                            p
+                        });
+                        c.handle.send(Command::Chat { room, message: clip(text), pending });
                         last_send = Instant::now();
+                        // Go back home after answering somewhere else.
+                        if home.is_some() && current != home && outbox.front().is_none_or(|n| Some(n.0) != current) {
+                            c.handle.send(Command::RoomChange(home.unwrap()));
+                            current = home;
+                        }
                     }
                 }
                 if games.dirty && last_save.elapsed() > Duration::from_secs(20) {
@@ -253,6 +309,34 @@ async fn run(args: &Args) -> Result<(), String> {
     c.handle.send(Command::Shutdown);
     println!("Saved. Bye!");
     result
+}
+
+const NOT_HERE: &str = "For the sake of keeping chats clear please refrain from using the bot anywhere else than factory floor. Keep the chats clean. I will not work here.";
+
+/// Keyed lines go to the front of the queue (a memory code must show at once);
+/// deletes go out as soon as the line's id is known.
+fn apply_effects(
+    games: &mut Games,
+    outbox: &mut std::collections::VecDeque<(RoomId, String, Option<String>)>,
+    sent_keys: &mut std::collections::HashMap<String, kordus_api::MessageId>,
+    delete_later: &mut std::collections::HashSet<String>,
+    c: &Conn,
+) {
+    for e in games.effects.drain(..) {
+        match e {
+            games::Effect::SayKeyed { room, text, key } => outbox.push_front((room, text, Some(key))),
+            games::Effect::Delete(key) => {
+                if let Some(id) = sent_keys.remove(&key) {
+                    c.handle.send(Command::Delete(id));
+                } else if let Some(pos) = outbox.iter().position(|o| o.2.as_deref() == Some(key.as_str())) {
+                    // Never sent: just drop it.
+                    outbox.remove(pos);
+                } else {
+                    delete_later.insert(key);
+                }
+            }
+        }
+    }
 }
 
 fn room_name(c: &Conn, id: RoomId) -> String {

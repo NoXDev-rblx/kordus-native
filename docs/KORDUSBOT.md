@@ -1,6 +1,9 @@
-# KordusBot
+# John Kordus
 
-Mini-games for Kordus chat. Prefix: `kb!`.
+Mini-games for Kordus chat (formerly KordusBot). Prefix: `kb!`.
+
+He plays in **factory floor** only. A command anywhere else gets: "For the sake of keeping chats clear please refrain from using the bot anywhere else than factory floor. Keep the chats clean. I will not work here." (at most once per room every 20 s).
+On start he renames the bot account to "John Kordus" (`--name` to change, `--name ""` to leave it).
 
 ## Start it
 
@@ -17,8 +20,9 @@ app's. The bot's account is not made the desktop app's default account. Use
 
 Options:
 
-- `--rooms hall,tower`: only play in these rooms (default: every room it can write in)
-- `--home hall`: the room it sits in while idle
+- `--rooms "factory floor"`: the rooms he plays in (default: factory floor)
+- `--home "factory floor"`: the room he sits in while idle
+- `--name "John Kordus"`: the name he gives the bot account
 - `--min-interval 1500`: minimum milliseconds between its messages (at least 1000)
 - `--server https://…`: use a custom Kordus server
 
@@ -26,36 +30,31 @@ Scores are kept in `%LOCALAPPDATA%\Kordus Native\data\kordusbot-games.json`.
 
 ## Commands
 
-| Command | What it does |
-|---|---|
-| `kb!help`, `kb!help duel`, `kb!help money` | command list |
-| `kb!daily` | 150 coins every 20 hours (everyone starts with 100) |
-| `kb!bal [@name]`, `kb!top`, `kb!give @name 50` | balances, leaderboard, gifts |
-| `kb!slots [bet]` | slot machine (bet a number, `half` or `all`; max 5000) |
-| `kb!coin heads [bet]` | coin flip, double or nothing |
-| `kb!roll`, `kb!roll 20`, `kb!roll 3d6` | dice |
-| `kb!8ball question` | magic 8-ball |
-| `kb!rps rock` | rock-paper-scissors against the bot (+5 coins for a win) |
-| `kb!fish` | fishing, every 45 s, 12 catches from boots to whales |
-| `kb!trivia` | 40 questions; first correct answer typed in chat wins 50 |
-| `kb!scramble` | unscramble the word (30 coins) |
-| `kb!guess` | guess the number from 1 to 100 (fewer tries, more coins) |
-| `kb!hangman` | type letters or the whole word, 6 lives (40 coins) |
-| `kb!hint`, `kb!stop` | hint or stop the running round |
-| `kb!duel @name [bet]` | shotgun duel (below) |
+`kb!help` shows the four groups; each has its own short list:
 
-### Shotgun duel
+- `kb!money`: `kb!daily` (150 every 20 h), `kb!bal [@name]`, `kb!top`, `kb!give @name 50`, `kb!fish`
+- `kb!casino`: `kb!slots [bet]`, `kb!coin heads [bet]` (bets: a number, `half` or `all`, max 5000)
+- `kb!games`: `kb!trivia`, `kb!scramble`, `kb!guess`, `kb!hangman`, `kb!memory [4-16]`, `kb!hint`, `kb!stop`, `kb!roll 2d6`, `kb!8ball`, `kb!rps rock`
+- `kb!versus`: `kb!buckshot [@name] [bet]`, `kb!accept`, `kb!decline`, `kb!shoot me|them`
 
-`kb!duel @name 50` challenges someone; they answer `kb!accept` or
-`kb!decline`. Each player has 3 ❤️. The shotgun is loaded with 2 to 6 shells,
-some live and some blank, in a random order; the bot says how many of each.
-On your turn:
+### Memory
 
-- `kb!shoot them`: a live shell takes a ❤️ from your opponent. Then it's their turn.
+`kb!memory` posts `REMEMBER: 011011`. A few seconds later he says `GO` and
+deletes the code. Only the player who started it answers, by typing the code
+back exactly. `kb!memory 10` for a longer code (4 to 16 digits; 6 coins per digit).
+
+### Buckshot
+
+`kb!buckshot` plays the dealer; `kb!buckshot @name 50` challenges a player, who
+answers `kb!accept` or `kb!decline`. 3 ❤️ each. The shotgun holds 2 to 6
+shells, live and blank, in a random order; the counts are announced at every
+load. On your turn:
+
+- `kb!shoot them`: a live shell takes a ❤️. Then it's their turn.
 - `kb!shoot me`: a blank lets you go again; a live shell costs you a ❤️.
 
-When the shotgun is empty it is reloaded. First to 0 ❤️ loses (and pays the bet).
-60 seconds to move, or you forfeit.
+The dealer only knows the announced counts, like you. Beat him and the house
+pays your bet. 60 seconds per move, or you forfeit. `kb!duel` still works.
 
 ## Manners
 
