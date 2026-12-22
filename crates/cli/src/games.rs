@@ -829,11 +829,19 @@ impl Games {
             let msg = self.finish_duel(&d, winner, loser);
             return format!("{line}{msg}");
         }
-        let left = d.shells.len();
-        let lives = d.shells.iter().filter(|s| **s).count();
         let hp = format!("{} {} · {} {}", names[0], "❤️".repeat(d.hp[0] as usize), names[1], "❤️".repeat(d.hp[1] as usize));
-        let next = &names[d.turn];
-        let shells = if left == 0 { "Empty, reload next.".to_owned() } else { format!("{left} left ({lives} live).") };
+        let next = names[d.turn].clone();
+        let shells = if d.shells.is_empty() {
+            // Reload at once and say what went in, so nobody is left looking at an empty gun.
+            let (fresh, l, b) = self.load();
+            if let Some(d) = self.duels.get_mut(&room) {
+                d.shells = fresh;
+            }
+            format!("Empty! Reloading: {l} live, {b} blank.")
+        } else {
+            let d = &self.duels[&room];
+            format!("{} left ({} live).", d.shells.len(), d.shells.iter().filter(|s| **s).count())
+        };
         format!("{line}{hp}. {shells} {next}'s turn.")
     }
 
@@ -1087,6 +1095,16 @@ mod tests {
             assert!(coins == START_COINS + 20 || coins == START_COINS - 20, "{coins}");
             assert!(!g.saved.players.contains_key(&DEALER));
         }
+    }
+
+    #[test]
+    fn buckshot_reloads_when_empty() {
+        let mut g = g();
+        g.on_message(&ctx(1, "a", 0.0), "kb!buckshot", &[]);
+        g.duels.get_mut(&30).unwrap().shells = vec![false];
+        let out = g.on_message(&ctx(1, "a", 1.0), "kb!shoot me", &[]);
+        assert!(out[0].1.contains("Reloading:"), "{}", out[0].1);
+        assert!(!g.duels[&30].shells.is_empty());
     }
 
     #[test]
