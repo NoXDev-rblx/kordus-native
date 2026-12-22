@@ -1,4 +1,6 @@
-//! Shared by kordus-cli and kordusbot: accounts, Steam QR sign-in, connecting.
+//! Shared by kordus, kordus-cli and kordusbot: accounts, Steam QR sign-in, connecting.
+//! Each program uses only part of it.
+#![allow(dead_code)]
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -46,7 +48,7 @@ pub fn store() -> Res<Store> {
 pub fn pick_account(store: &Store, want: Option<&str>) -> Res<AccountRecord> {
     let accounts = store.accounts().map_err(|e| e.to_string())?;
     if accounts.is_empty() {
-        return Err("no accounts yet: run `kordus login`".into());
+        return Err("no accounts yet: run `kordus-cli login`".into());
     }
     let found = match want {
         Some(w) => accounts.iter().find(|a| a.id.to_string() == w || a.name.eq_ignore_ascii_case(w)),
@@ -68,7 +70,7 @@ pub async fn session_me(want: Option<&str>) -> Res<(AccountRecord, Secret, kordu
     let st = store()?;
     let acc = pick_account(&st, want)?;
     let vault = KeyringStore;
-    let cookie = vault.load(acc.id).map_err(|e| format!("no saved session for {} ({e}); run `kordus login`", acc.name))?;
+    let cookie = vault.load(acc.id).map_err(|e| format!("no saved session for {} ({e}); run `kordus-cli login`", acc.name))?;
     let mut http = KordusHttp::new(kordus_api::http::client(), cookie.expose().to_owned());
     match http.check_session().await {
         Ok(check) => {
@@ -81,7 +83,7 @@ pub async fn session_me(want: Option<&str>) -> Res<(AccountRecord, Secret, kordu
         }
         Err(kordus_api::ApiError::SessionExpired) => {
             let _ = st.set_session_valid(acc.id, false);
-            Err(format!("the session for {} has expired; run `kordus login`", acc.name))
+            Err(format!("the session for {} has expired; run `kordus-cli login`", acc.name))
         }
         Err(e) => Err(format!("could not reach {}: {e}", kordus_api::server().host)),
     }

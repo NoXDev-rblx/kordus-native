@@ -1,4 +1,4 @@
-//! `kordus bot`: a JSON-lines bridge for bots written in any language.
+//! `kordus-cli bot`: a JSON-lines bridge for bots written in any language.
 //!
 //! Events go out one JSON object per line, commands come in the same way.
 //! By default that is this process's stdout/stdin; with `--exec "python bot.py"`

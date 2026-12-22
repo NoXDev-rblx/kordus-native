@@ -1,6 +1,6 @@
 // A tiny Kordus bot in Node.js. Run it with:
 //
-//   kordus bot --room robots --prefix ! --exec "node greeter_bot.js"
+//   kordus-cli bot --room robots --prefix ! --exec "node greeter_bot.js"
 //
 // Events arrive as JSON lines on stdin, commands go out as JSON lines on stdout.
 const readline = require("readline");

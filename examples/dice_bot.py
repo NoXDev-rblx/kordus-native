@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """A tiny Kordus bot. Run it with:
 
-    kordus bot --room robots --prefix ! --exec "python3 dice_bot.py"
+    kordus-cli bot --room robots --prefix ! --exec "python3 dice_bot.py"
 
-kordus writes one JSON event per line to our stdin, and we write one JSON
+kordus-cli writes one JSON event per line to our stdin, and we write one JSON
 command per line to stdout. That's the whole protocol.
 """
 import json
@@ -46,4 +46,4 @@ for line in sys.stdin:
             do(op="send", text="commands: !ping, !roll 2d6, !8ball question")
 
     elif ev["type"] == "error":
-        print("kordus says:", ev["error"], file=sys.stderr)
+        print("kordus-cli says:", ev["error"], file=sys.stderr)
