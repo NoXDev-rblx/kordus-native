@@ -26,17 +26,43 @@ const MAX_LEN: usize = 1800;
 const INPUT: &str = "composer";
 const LOG: &str = "log";
 
-// Classic IRC client look: light window chrome, black chat log.
-const CHROME: Color = Color::from_rgb(0.925, 0.925, 0.93);
-const FIELD: Color = Color::WHITE;
-const EDGE: Color = Color::from_rgb(0.62, 0.62, 0.66);
-const INK: Color = Color::from_rgb(0.08, 0.08, 0.1);
+// Classic IRC client look: window chrome around a black chat log.
+// Light or dark chrome, picked in Settings.
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn pick(light: Color, dark_c: Color) -> Color {
+    if dark() { dark_c } else { light }
+}
+
+fn chrome() -> Color {
+    pick(Color::from_rgb(0.925, 0.925, 0.93), Color::from_rgb(0.118, 0.122, 0.141))
+}
+fn field() -> Color {
+    pick(Color::WHITE, Color::from_rgb(0.165, 0.17, 0.192))
+}
+fn edge() -> Color {
+    pick(Color::from_rgb(0.62, 0.62, 0.66), Color::from_rgb(0.27, 0.275, 0.31))
+}
+fn ink() -> Color {
+    pick(Color::from_rgb(0.08, 0.08, 0.1), Color::from_rgb(0.9, 0.9, 0.92))
+}
+fn muted() -> Color {
+    pick(Color::from_rgb(0.42, 0.42, 0.46), Color::from_rgb(0.6, 0.6, 0.66))
+}
+fn hot() -> Color {
+    pick(Color::from_rgb(0.8, 0.15, 0.15), Color::from_rgb(1.0, 0.42, 0.42))
+}
+fn hover() -> Color {
+    pick(Color::from_rgb(0.88, 0.92, 0.98), Color::from_rgb(0.21, 0.23, 0.29))
+}
 const LOG_BG: Color = Color::BLACK;
 const LOG_TEXT: Color = Color::from_rgb(0.86, 0.86, 0.86);
 const LOG_DIM: Color = Color::from_rgb(0.55, 0.55, 0.58);
 const SELECT: Color = Color::from_rgb(0.2, 0.45, 0.85);
-const HOT: Color = Color::from_rgb(0.8, 0.15, 0.15);
-const MUTED: Color = Color::from_rgb(0.42, 0.42, 0.46);
 const CORAL: Color = Color::from_rgb(1.0, 0.478, 0.349);
 const VIOLET: Color = Color::from_rgb(0.486, 0.302, 1.0);
 const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
@@ -62,14 +88,14 @@ fn main() -> iced::Result {
         .title(App::title)
         .theme(|_: &App| {
             Theme::custom(
-                "YapClient2",
+                if dark() { "YapClient2 dark" } else { "YapClient2" },
                 iced::theme::Palette {
-                    background: CHROME,
-                    text: INK,
+                    background: chrome(),
+                    text: ink(),
                     primary: SELECT,
                     success: Color::from_rgb(0.12, 0.62, 0.23),
                     warning: Color::from_rgb(0.85, 0.6, 0.1),
-                    danger: HOT,
+                    danger: hot(),
                 },
             )
         })
@@ -112,6 +138,7 @@ struct Prefs {
     status: Status,
     last_channel: Option<String>,
     ids: Ids,
+    dark: bool,
 }
 
 fn prefs_path() -> Option<std::path::PathBuf> {
@@ -119,7 +146,16 @@ fn prefs_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_prefs() -> Prefs {
-    prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let mut p: Prefs = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // Only the server is picked by the user; status and registry are fixed.
+    let d = Ids::default();
+    p.ids.status = d.status;
+    p.ids.registry = d.registry;
+    if !is_snowflake(&p.ids.category) {
+        p.ids.category = d.category;
+    }
+    DARK.store(p.dark, std::sync::atomic::Ordering::Relaxed);
+    p
 }
 
 fn save_prefs(p: &Prefs) {
@@ -181,9 +217,7 @@ enum Qr {
 /// The Settings screen's unsaved fields.
 #[derive(Debug, Clone, Default)]
 struct SettingsDraft {
-    category: String,
-    status: String,
-    registry: String,
+    server: String,
 }
 
 struct App {
@@ -241,10 +275,9 @@ enum Msg {
     Heartbeat,
     OpenSettings,
     CloseSettings,
-    EditCategory(String),
-    EditStatus(String),
-    EditRegistry(String),
-    DefaultIds,
+    EditServer(String),
+    DefaultServer,
+    SetDark(bool),
     SaveSettings,
     SetRole(String, Role),
     SignOut,
@@ -287,7 +320,10 @@ impl App {
         };
         #[cfg(debug_assertions)]
         if let Some(v) = std::env::var_os("YC2_PREVIEW") {
-            app.preview(v == "settings");
+            if v.to_string_lossy().contains("dark") {
+                DARK.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            app.preview(v.to_string_lossy().contains("settings"));
             return (app, Task::none());
         }
         let task = app.next_step();
@@ -299,7 +335,7 @@ impl App {
     fn preview(&mut self, settings: bool) {
         let ids = ["76561198000000001", "76561198000000002", "76561198000000003", "76561198000000004", "76561198000000005"];
         let names = ["you", "mike", "lyra", "bravo", "kai"];
-        self.prefs = Prefs { steam_id: ids[0].into(), name: names[0].into(), status: Status::Online, last_channel: None, ids: Ids::default() };
+        self.prefs = Prefs { steam_id: ids[0].into(), name: names[0].into(), status: Status::Online, last_channel: None, ids: Ids::default(), dark: dark() };
         self.token = Some("preview".into());
         self.link = Link::Online;
         self.me_bot = Some("bot".into());
@@ -750,48 +786,43 @@ impl App {
             }
             Msg::Heartbeat => return self.publish_status(self.prefs.status),
             Msg::OpenSettings => {
-                let ids = self.ids().clone();
-                self.settings = Some(SettingsDraft { category: ids.category, status: ids.status, registry: ids.registry });
+                self.settings = Some(SettingsDraft { server: self.ids().category.clone() });
             }
             Msg::CloseSettings => self.settings = None,
-            Msg::EditCategory(v) => {
+            Msg::EditServer(v) => {
                 if let Some(s) = &mut self.settings {
-                    s.category = v.trim().to_owned();
+                    s.server = v.trim().to_owned();
                 }
             }
-            Msg::EditStatus(v) => {
+            Msg::DefaultServer => {
                 if let Some(s) = &mut self.settings {
-                    s.status = v.trim().to_owned();
+                    s.server = proto::CHAT_CATEGORY.into();
                 }
             }
-            Msg::EditRegistry(v) => {
-                if let Some(s) = &mut self.settings {
-                    s.registry = v.trim().to_owned();
-                }
-            }
-            Msg::DefaultIds => {
-                let d = Ids::default();
-                self.settings = Some(SettingsDraft { category: d.category, status: d.status, registry: d.registry });
+            Msg::SetDark(on) => {
+                DARK.store(on, std::sync::atomic::Ordering::Relaxed);
+                self.prefs.dark = on;
+                save_prefs(&self.prefs);
             }
             Msg::SaveSettings => {
                 let Some(s) = self.settings.clone() else { return Task::none() };
-                if ![&s.category, &s.status, &s.registry].iter().all(|v| is_snowflake(v)) {
-                    self.error = Some("Each ID should be a Discord ID: a long number. Right-click a channel or category in Discord > Copy ID.".into());
+                if !is_snowflake(&s.server) {
+                    self.error = Some("The server ID should be a Discord ID: a long number. Right-click the category in Discord > Copy ID.".into());
                     return Task::none();
                 }
-                let ids = Ids { category: s.category, status: s.status, registry: s.registry };
                 self.settings = None;
-                if ids == self.prefs.ids {
+                if s.server == self.prefs.ids.category {
                     return Task::none();
                 }
-                // Leave the old server as offline, then join the new one.
-                let off = self.publish_status(Status::Offline);
-                self.prefs.ids = ids;
+                // Switching servers changes which channels show; the people,
+                // statuses and roles are shared, so only the chat is reset.
+                self.prefs.ids.category = s.server;
                 self.prefs.last_channel = None;
                 save_prefs(&self.prefs);
-                self.reset_server_state();
-                let join = if self.link == Link::Online { self.join_server() } else { Task::none() };
-                return Task::batch([off, join]);
+                self.channel = None;
+                if let Some(t) = self.open_first_channel() {
+                    return t;
+                }
             }
             Msg::SetRole(target, role) => {
                 if self.my_role() != Role::Admin || target == self.prefs.steam_id {
@@ -949,14 +980,14 @@ impl App {
         container(col.push(body))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style { background: Some(CHROME.into()), text_color: Some(INK), ..Default::default() })
+            .style(|_| container::Style { background: Some(chrome().into()), text_color: Some(ink()), ..Default::default() })
             .into()
     }
 
     fn card<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
         container(container(content).padding(24).max_width(420).style(|_| container::Style {
-            background: Some(FIELD.into()),
-            border: Border { radius: 2.0.into(), width: 1.0, color: EDGE },
+            background: Some(field().into()),
+            border: Border { radius: 2.0.into(), width: 1.0, color: edge() },
             ..Default::default()
         }))
         .center(Length::Fill)
@@ -967,21 +998,21 @@ impl App {
         let mut c = column![
             logo(40.0),
             text("Sign in with Steam").size(22).font(BOLD),
-            text("Open the Steam app on your phone, tap the Steam Guard shield, then \"Scan a QR code\".").color(MUTED),
+            text("Open the Steam app on your phone, tap the Steam Guard shield, then \"Scan a QR code\".").color(muted()),
         ]
         .spacing(12)
         .align_x(iced::Alignment::Center);
         c = match &self.qr {
             Some(Qr::Showing(_, data)) => c.push(container(qr_code(data).cell_size(5)).padding(10).style(|_| container::Style {
                 background: Some(Color::WHITE.into()),
-                border: Border { radius: 0.0.into(), width: 1.0, color: EDGE },
+                border: Border { radius: 0.0.into(), width: 1.0, color: edge() },
                 ..Default::default()
             })),
             Some(Qr::Finishing) => c.push(text("Approved, getting your Steam name…").color(SELECT)),
-            Some(Qr::Failed(e)) => c.push(text(format!("Sign-in failed: {e}")).color(HOT)).push(button(text("Try again")).style(raised()).padding([4, 14]).on_press(Msg::QrStart)),
-            _ => c.push(text("Getting a code from Steam…").color(MUTED)),
+            Some(Qr::Failed(e)) => c.push(text(format!("Sign-in failed: {e}")).color(hot())).push(button(text("Try again")).style(raised()).padding([4, 14]).on_press(Msg::QrStart)),
+            _ => c.push(text("Getting a code from Steam…").color(muted())),
         };
-        c = c.push(text("Only your Steam ID and public name are used. No password, and nothing from Steam is kept.").size(12).color(MUTED));
+        c = c.push(text("Only your Steam ID and public name are used. No password, and nothing from Steam is kept.").size(12).color(muted()));
         Self::card(c)
     }
 
@@ -990,8 +1021,8 @@ impl App {
             column![
                 logo(40.0),
                 text(format!("Hi {}!", self.prefs.name)).size(22).font(BOLD),
-                text("This copy of YapClient2 has no bot token yet. Paste it once and it's kept in this computer's keychain.").color(MUTED),
-                text_input("bot token", &self.token_input).secure(true).on_input(Msg::TokenInput).on_submit(Msg::TokenSave).padding(8),
+                text("This copy of YapClient2 has no bot token yet. Paste it once and it's kept in this computer's keychain.").color(muted()),
+                text_input("bot token", &self.token_input).style(input_style).secure(true).on_input(Msg::TokenInput).on_submit(Msg::TokenSave).padding(8),
                 button(text("Continue")).style(raised()).padding([4, 14]).on_press(Msg::TokenSave),
             ]
             .spacing(12)
@@ -1002,10 +1033,10 @@ impl App {
     /// Menu-style strip at the top.
     fn toolbar(&self) -> Element<'_, Msg> {
         let link = match &self.link {
-            Link::Online => text("connected").size(12).color(Color::from_rgb(0.12, 0.55, 0.2)),
-            Link::Connecting => text("connecting…").size(12).color(MUTED),
-            Link::Lost(e) => text(format!("reconnecting ({e})")).size(12).color(HOT),
-            Link::Failed(e) => text(e.clone()).size(12).color(HOT),
+            Link::Online => text("connected").size(12).color(pick(Color::from_rgb(0.12, 0.55, 0.2), Color::from_rgb(0.35, 0.8, 0.45))),
+            Link::Connecting => text("connecting…").size(12).color(muted()),
+            Link::Lost(e) => text(format!("reconnecting ({e})")).size(12).color(hot()),
+            Link::Failed(e) => text(e.clone()).size(12).color(hot()),
         };
         let settings_open = self.settings.is_some();
         container(
@@ -1016,7 +1047,7 @@ impl App {
                 button(text("Settings").size(13)).padding([2, 8]).style(menu(settings_open)).on_press(if settings_open { Msg::CloseSettings } else { Msg::OpenSettings }),
                 space().width(Length::Fill),
                 link,
-                text("Status").size(12).color(MUTED),
+                text("Status").size(12).color(muted()),
                 pick_list(Status::PICKABLE, Some(self.prefs.status), Msg::SetStatus).padding([1, 6]).text_size(12),
             ]
             .spacing(6)
@@ -1031,7 +1062,7 @@ impl App {
         let mut t = column![text(format!("▾ {}", self.server_name())).font(BOLD).size(13)].spacing(1);
         let chans = self.chat_channels();
         if chans.is_empty() {
-            t = t.push(text("   no channels yet").size(12).color(MUTED));
+            t = t.push(text("   no channels yet").size(12).color(muted()));
         }
         for c in chans {
             let selected = self.channel.as_deref() == Some(c.id.as_str()) && self.settings.is_none();
@@ -1041,13 +1072,13 @@ impl App {
             let (fg, bg) = if selected {
                 (Color::WHITE, SELECT)
             } else if unread > 0 {
-                (HOT, FIELD)
+                (hot(), field())
             } else {
-                (INK, FIELD)
+                (ink(), field())
             };
             let mut line = row![text(label).size(13).color(fg).font(if unread > 0 && !selected { BOLD } else { Font::DEFAULT })].spacing(4);
             if unread > 0 && !selected {
-                line = line.push(text(format!("({unread})")).size(12).color(HOT));
+                line = line.push(text(format!("({unread})")).size(12).color(hot()));
             }
             t = t.push(row![space().width(14), button(line).padding([1, 4]).width(Length::Fill).style(flat(bg, fg)).on_press(Msg::Open(c.id.clone()))]);
         }
@@ -1071,12 +1102,12 @@ impl App {
         let mut list = column![].spacing(2);
         for (id, s, r) in &people {
             let name = if id == &self.prefs.steam_id { self.prefs.name.clone() } else { self.display_name(id, "someone") };
-            let color = if *s == Status::Offline { MUTED } else { role_color(*r, false).unwrap_or(INK) };
+            let color = if *s == Status::Offline { muted() } else { role_color(*r, dark()).unwrap_or(ink()) };
             list = list.push(row![dot(*s), text(format!("{}{name}", r.prefix())).size(13).color(color)].spacing(6).align_y(iced::Alignment::Center));
         }
         let head = container(text(format!("{ops} ops, {online} online")).size(12)).padding([3, 6]).width(Length::Fill).style(|_| container::Style {
-            background: Some(CHROME.into()),
-            border: Border { width: 1.0, color: EDGE, radius: 0.0.into() },
+            background: Some(chrome().into()),
+            border: Border { width: 1.0, color: edge(), radius: 0.0.into() },
             ..Default::default()
         });
         column![head, space().height(4), panel(scrollable(list).height(Length::Fill), 170.0)].width(170).into()
@@ -1093,18 +1124,13 @@ impl App {
         } else {
             self.channel_name().map(|c| format!("Message #{c}")).unwrap_or_else(|| "…".into())
         };
-        let mut input = text_input(&placeholder, if readonly { "" } else { &self.draft }).id(Id::new(INPUT)).padding([4, 6]).size(13).font(MONO).width(Length::Fill).style(|t, s| {
-            let mut st = text_input::default(t, s);
-            st.background = FIELD.into();
-            st.border = Border { radius: 0.0.into(), width: 1.0, color: if matches!(s, text_input::Status::Focused { .. }) { SELECT } else { EDGE } };
-            st
-        });
+        let mut input = text_input(&placeholder, if readonly { "" } else { &self.draft }).id(Id::new(INPUT)).padding([4, 6]).size(13).font(MONO).width(Length::Fill).style(input_style);
         if !readonly && self.settings.is_none() {
             input = input.on_input(Msg::Draft).on_submit(Msg::Send);
         }
-        let nick = container(text(self.prefs.name.clone()).size(13).font(MONO_BOLD).color(role_color(self.my_role(), false).unwrap_or(INK))).padding([4, 8]).style(|_| container::Style {
-            background: Some(FIELD.into()),
-            border: Border { width: 1.0, color: EDGE, radius: 0.0.into() },
+        let nick = container(text(self.prefs.name.clone()).size(13).font(MONO_BOLD).color(role_color(self.my_role(), dark()).unwrap_or(ink()))).padding([4, 8]).style(|_| container::Style {
+            background: Some(field().into()),
+            border: Border { width: 1.0, color: edge(), radius: 0.0.into() },
             ..Default::default()
         });
         let bottom = row![space().width(170), nick, input, space().width(170)].spacing(4).align_y(iced::Alignment::Center);
@@ -1150,25 +1176,30 @@ impl App {
         container(scrollable(log).id(Id::new(LOG)).height(Length::Fill).width(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style { background: Some(LOG_BG.into()), border: Border { width: 1.0, color: EDGE, radius: 0.0.into() }, ..Default::default() })
+            .style(|_| container::Style { background: Some(LOG_BG.into()), border: Border { width: 1.0, color: edge(), radius: 0.0.into() }, ..Default::default() })
             .into()
     }
 
     fn settings_view(&self) -> Element<'_, Msg> {
         let Some(s) = &self.settings else { return space().into() };
-        fn field<'a>(label: &'static str, hint: &'static str, value: &str, on: fn(String) -> Msg) -> Element<'a, Msg> {
-            column![text(label).font(BOLD).size(13), text_input("", value).on_input(on).padding([4, 6]).size(13).font(MONO), text(hint).size(11).color(MUTED)].spacing(2).into()
-        }
         let server = column![
             text("Server").size(16).font(BOLD),
-            text("A server is a Discord category, and its text channels show up on the left. To join another server, paste its category ID here.").size(12).color(MUTED),
-            field("Server (category) ID", "Right-click the category in Discord > Copy ID", &s.category, Msg::EditCategory),
-            field("Status channel ID", "Where everyone's Online / Away / Do not disturb is kept", &s.status, Msg::EditStatus),
-            field("Registry channel ID", "Where Steam IDs, names and roles are kept", &s.registry, Msg::EditRegistry),
+            text("To join another server, paste its server ID.").size(12).color(muted()),
+            text("Server ID").font(BOLD).size(13),
+            text_input("", &s.server).on_input(Msg::EditServer).on_submit(Msg::SaveSettings).padding([4, 6]).size(13).font(MONO).style(input_style),
             row![
                 button(text("Save and join").size(13)).padding([3, 12]).style(raised()).on_press(Msg::SaveSettings),
-                button(text("Defaults").size(13)).padding([3, 12]).style(raised()).on_press(Msg::DefaultIds),
-                button(text("Close").size(13)).padding([3, 12]).style(raised()).on_press(Msg::CloseSettings),
+                button(text("Reset to default").size(13)).padding([3, 12]).style(raised()).on_press(Msg::DefaultServer),
+            ]
+            .spacing(6),
+        ]
+        .spacing(8);
+
+        let appearance = column![
+            text("Appearance").size(16).font(BOLD),
+            row![
+                button(text("Light").size(13)).padding([3, 12]).style(choice(!dark())).on_press(Msg::SetDark(false)),
+                button(text("Dark").size(13)).padding([3, 12]).style(choice(dark())).on_press(Msg::SetDark(true)),
             ]
             .spacing(6),
         ]
@@ -1183,7 +1214,7 @@ impl App {
                 "Only Administrators can change roles. The first one is made from Discord itself: post --admin <steamid> in the registry channel."
             })
             .size(12)
-            .color(MUTED),
+            .color(muted()),
         ]
         .spacing(6);
         let mut people: Vec<(&String, &String)> = self.names.iter().map(|(id, (n, _))| (id, n)).collect();
@@ -1195,12 +1226,12 @@ impl App {
                 let target = id.clone();
                 pick_list(Role::ALL, Some(role), move |r| Msg::SetRole(target.clone(), r)).padding([1, 6]).text_size(12).into()
             } else {
-                text(role.to_string()).size(12).color(role_color(role, false).unwrap_or(MUTED)).into()
+                text(role.to_string()).size(12).color(role_color(role, dark()).unwrap_or(muted())).into()
             };
             accounts = accounts.push(
                 row![
-                    text(if me { format!("{name} (you)") } else { name.clone() }).size(13).font(BOLD).color(role_color(role, false).unwrap_or(INK)).width(Length::Fill),
-                    text(id.as_str()).size(11).font(MONO).color(MUTED),
+                    text(if me { format!("{name} (you)") } else { name.clone() }).size(13).font(BOLD).color(role_color(role, dark()).unwrap_or(ink())).width(Length::Fill),
+                    text(id.as_str()).size(11).font(MONO).color(muted()),
                     picker,
                 ]
                 .spacing(10)
@@ -1209,16 +1240,16 @@ impl App {
         }
         accounts = accounts.push(space().height(10)).push(
             row![
-                text(format!("Signed in as {} ({})", self.prefs.name, self.prefs.steam_id)).size(12).color(MUTED).width(Length::Fill),
+                text(format!("Signed in as {} ({})", self.prefs.name, self.prefs.steam_id)).size(12).color(muted()).width(Length::Fill),
                 button(text("Sign out").size(13)).padding([3, 12]).style(raised()).on_press(Msg::SignOut),
             ]
             .align_y(iced::Alignment::Center),
         );
 
-        container(scrollable(container(column![server, rule::horizontal(1), accounts].spacing(16)).padding(16).max_width(640)).height(Length::Fill))
+        container(scrollable(container(column![server, rule::horizontal(1), appearance, rule::horizontal(1), accounts, button(text("Close").size(13)).padding([3, 12]).style(raised()).on_press(Msg::CloseSettings)].spacing(16)).padding(16).max_width(640)).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style { background: Some(FIELD.into()), border: Border { width: 1.0, color: EDGE, radius: 0.0.into() }, ..Default::default() })
+            .style(|_| container::Style { background: Some(field().into()), border: Border { width: 1.0, color: edge(), radius: 0.0.into() }, ..Default::default() })
             .into()
     }
 }
@@ -1228,7 +1259,7 @@ fn panel<'a>(content: impl Into<Element<'a, Msg>>, width: f32) -> Element<'a, Ms
         .width(width)
         .height(Length::Fill)
         .padding(4)
-        .style(|_| container::Style { background: Some(FIELD.into()), border: Border { width: 1.0, color: EDGE, radius: 0.0.into() }, ..Default::default() })
+        .style(|_| container::Style { background: Some(field().into()), border: Border { width: 1.0, color: edge(), radius: 0.0.into() }, ..Default::default() })
         .into()
 }
 
@@ -1267,11 +1298,31 @@ fn nick_color(key: &str) -> Color {
     P[(h % P.len() as u32) as usize]
 }
 
+fn input_style(t: &Theme, s: text_input::Status) -> text_input::Style {
+    let mut st = text_input::default(t, s);
+    st.background = field().into();
+    st.value = ink();
+    st.placeholder = muted();
+    st.border = Border { radius: 0.0.into(), width: 1.0, color: if matches!(s, text_input::Status::Focused { .. }) { SELECT } else { edge() } };
+    st
+}
+
+/// One of a set of options, like Light / Dark.
+fn choice(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |t, st| {
+        if on {
+            button::Style { background: Some(Background::Color(SELECT)), text_color: Color::WHITE, border: Border { width: 1.0, color: SELECT, radius: 2.0.into() }, ..Default::default() }
+        } else {
+            raised()(t, st)
+        }
+    }
+}
+
 /// A plain flat button: list rows and the like.
 fn flat(bg: Color, fg: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, st| {
         let bg = match st {
-            button::Status::Hovered if bg == FIELD => Color::from_rgb(0.88, 0.92, 0.98),
+            button::Status::Hovered if bg == field() => hover(),
             _ => bg,
         };
         button::Style { background: Some(Background::Color(bg)), text_color: fg, border: Border::default(), ..Default::default() }
@@ -1284,7 +1335,7 @@ fn menu(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
         let hot = open || matches!(st, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: hot.then_some(Background::Color(SELECT)),
-            text_color: if hot { Color::WHITE } else { INK },
+            text_color: if hot { Color::WHITE } else { ink() },
             border: Border::default(),
             ..Default::default()
         }
@@ -1294,13 +1345,15 @@ fn menu(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 /// An old-school raised push button.
 fn raised() -> impl Fn(&Theme, button::Status) -> button::Style {
     |_, st| {
-        let bg = match st {
-            button::Status::Hovered => Color::from_rgb(0.97, 0.97, 0.98),
-            button::Status::Pressed => Color::from_rgb(0.85, 0.85, 0.87),
-            button::Status::Disabled => Color::from_rgb(0.9, 0.9, 0.9),
-            _ => Color::from_rgb(0.93, 0.93, 0.94),
+        let bg = match (st, dark()) {
+            (button::Status::Hovered, false) => Color::from_rgb(0.97, 0.97, 0.98),
+            (button::Status::Pressed, false) => Color::from_rgb(0.85, 0.85, 0.87),
+            (_, false) => Color::from_rgb(0.93, 0.93, 0.94),
+            (button::Status::Hovered, true) => Color::from_rgb(0.26, 0.27, 0.31),
+            (button::Status::Pressed, true) => Color::from_rgb(0.16, 0.16, 0.19),
+            (_, true) => Color::from_rgb(0.21, 0.215, 0.245),
         };
-        button::Style { background: Some(Background::Color(bg)), text_color: INK, border: Border { width: 1.0, color: EDGE, radius: 2.0.into() }, ..Default::default() }
+        button::Style { background: Some(Background::Color(bg)), text_color: ink(), border: Border { width: 1.0, color: edge(), radius: 2.0.into() }, ..Default::default() }
     }
 }
 
