@@ -112,12 +112,6 @@ pub fn save_to_keychain(t: &str) -> Result<(), String> {
     keyring().ok_or("no keychain")?.set_password(t).map_err(|e| e.to_string())
 }
 
-pub fn forget() {
-    if let Some(k) = keyring() {
-        let _ = k.delete_credential();
-    }
-}
-
 /// `token.txt` next to the exe, moved into the keychain.
 pub fn import_file() -> Option<String> {
     let path = std::env::current_exe().ok()?.parent()?.join("token.txt");

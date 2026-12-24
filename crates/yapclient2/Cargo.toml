@@ -9,9 +9,8 @@ name = "YapClient2"
 path = "src/main.rs"
 
 [dependencies]
-kordus-auth.workspace = true
 # Software rendering only (no wgpu) keeps the exe small.
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "tokio", "qr_code"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "tokio"] }
 tokio.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
@@ -22,6 +21,10 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 directories = "6"
+# PIN hashing.
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+getrandom = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [build-dependencies]

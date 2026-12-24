@@ -1,9 +1,8 @@
 //! YapClient2: a small IRC-style chat app that uses a Discord server as its
 //! backend. Proof of concept.
 //!
-//! People sign in with Steam (QR code, no password), and everything else
-//! goes through one Discord bot: chat messages, a registry of Steam IDs,
-//! names and roles, and statuses. See `proto.rs` for the formats.
+//! People sign in with a username and PIN, and everything goes through one
+//! Discord bot: chat messages, a registry of accounts and roles, and statuses. See `proto.rs` for the formats.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -13,12 +12,10 @@ mod token;
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{button, column, container, pick_list, qr_code, row, rule, scrollable, space, text, text_input, Id};
+use iced::widget::{button, column, container, pick_list, row, rule, scrollable, space, text, text_input, Id};
 use iced::{border, window, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme};
-use kordus_auth::steam::{self, PollStatus, QrChallenge, SteamQrLogin};
 use proto::{DiscordCommand, Record, Role, Status};
 use serde::{Deserialize, Serialize};
 
@@ -133,7 +130,7 @@ fn newer(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Prefs {
-    steam_id: String,
+    user_id: String,
     name: String,
     status: Status,
     last_channel: Option<String>,
@@ -191,8 +188,8 @@ impl Hash for Conn {
 #[derive(Debug, Clone)]
 struct Line {
     id: String,
-    /// Steam ID for YapClient2 messages; None for ones written in Discord.
-    steam_id: Option<String>,
+    /// User id for YapClient2 messages; None for ones written in Discord.
+    user: Option<String>,
     name: String,
     text: String,
     time: String,
@@ -206,12 +203,15 @@ enum Link {
     Failed(String),
 }
 
-#[derive(Debug, Clone)]
-enum Qr {
-    Starting,
-    Showing(QrChallenge, Arc<qr_code::Data>),
-    Finishing,
-    Failed(String),
+/// The sign-in / create-account form.
+#[derive(Debug, Clone, Default)]
+struct LoginForm {
+    creating: bool,
+    name: String,
+    pin: String,
+    pin2: String,
+    busy: bool,
+    error: Option<String>,
 }
 
 /// The Settings screen's unsaved fields.
@@ -224,10 +224,8 @@ struct SettingsDraft {
 struct App {
     prefs: Prefs,
     token: Option<String>,
-    baked: bool,
     token_input: String,
-    qr: Option<Qr>,
-    steam: Arc<SteamQrLogin>,
+    login: LoginForm,
     conn: Option<Conn>,
     rest: Option<discord::Rest>,
     link: Link,
@@ -239,9 +237,11 @@ struct App {
     unread: HashMap<String, u32>,
     /// Channel → (id of the newest --readonly/--readwrite message, read-only?).
     readonly: HashMap<String, (String, bool)>,
-    /// Steam ID → (name, registry message id).
+    /// User id → (name, registry message id).
     names: HashMap<String, (String, String)>,
-    /// Steam ID → (status, time, status message id).
+    /// User id → (salt, PIN hash).
+    pins: HashMap<String, (String, String)>,
+    /// User id → (status, time, status message id).
     statuses: HashMap<String, (Status, i64, String)>,
     /// Role records from the app: target → (role, set by, message id).
     role_records: HashMap<String, (Role, String, String)>,
@@ -257,11 +257,13 @@ struct App {
 
 #[derive(Debug, Clone)]
 enum Msg {
-    QrStart,
-    QrBegun(Result<QrChallenge, String>),
-    QrTick,
-    QrPolled(QrChallenge, Result<PollStatus, String>),
-    SignedIn(Result<(String, String), String>),
+    LoginMode(bool),
+    LoginName(String),
+    LoginPin(String),
+    LoginPin2(String),
+    LoginSubmit,
+    LoginChecked(String, bool),
+    Created(String, String, String),
     TokenInput(String),
     TokenSave,
     Gateway(discord::Event),
@@ -295,11 +297,9 @@ impl App {
         let found = token::find();
         let mut app = App {
             prefs,
-            baked: found.as_ref().is_some_and(|f| f.1),
             token: found.map(|f| f.0),
             token_input: String::new(),
-            qr: None,
-            steam: Arc::new(SteamQrLogin::new()),
+            login: LoginForm::default(),
             conn: None,
             rest: None,
             link: Link::Connecting,
@@ -311,6 +311,7 @@ impl App {
             unread: HashMap::new(),
             readonly: HashMap::new(),
             names: HashMap::new(),
+            pins: HashMap::new(),
             statuses: HashMap::new(),
             role_records: HashMap::new(),
             discord_roles: Vec::new(),
@@ -327,6 +328,10 @@ impl App {
                 DARK.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             app.preview(v.to_string_lossy().contains("settings"));
+            if v.to_string_lossy().contains("login") {
+                app.prefs.user_id.clear();
+                app.login = LoginForm { creating: true, name: "betonex".into(), pin: "123456".into(), pin2: "12345".into(), error: Some("The two PINs don't match.".into()), ..Default::default() };
+            }
             return (app, Task::none());
         }
         let task = app.next_step();
@@ -336,12 +341,13 @@ impl App {
     /// Debug builds: fake data for checking the layout without a server.
     #[cfg(debug_assertions)]
     fn preview(&mut self, settings: bool) {
-        let ids = ["76561198000000001", "76561198000000002", "76561198000000003", "76561198000000004", "76561198000000005"];
+        let ids = ["00000000000000a1", "00000000000000a2", "00000000000000a3", "00000000000000a4", "00000000000000a5"];
         let names = ["you", "mike", "lyra", "bravo", "kai"];
-        self.prefs = Prefs { steam_id: ids[0].into(), name: names[0].into(), status: Status::Online, last_channel: None, ids: Ids::default(), dark: dark() };
+        self.prefs = Prefs { user_id: ids[0].into(), name: names[0].into(), status: Status::Online, last_channel: None, ids: Ids::default(), dark: dark() };
         self.token = Some("preview".into());
         self.link = Link::Online;
         self.me_bot = Some("bot".into());
+        self.records_loaded = 2;
         for (i, (id, n)) in ids.iter().zip(names).enumerate() {
             self.names.insert((*id).into(), (n.into(), i.to_string()));
             let s = [Status::Online, Status::Away, Status::Dnd, Status::Online, Status::Online][i];
@@ -358,7 +364,7 @@ impl App {
         self.readonly.insert("c0".into(), ("9".into(), true));
         self.unread.insert("c2".into(), 3);
         self.channel = Some("c1".into());
-        let l = |i: usize, who: Option<usize>, name: &str, text: &str, t: &str| Line { id: i.to_string(), steam_id: who.map(|w| ids[w].to_owned()), name: name.into(), text: text.into(), time: t.into() };
+        let l = |i: usize, who: Option<usize>, name: &str, text: &str, t: &str| Line { id: i.to_string(), user: who.map(|w| ids[w].to_owned()), name: name.into(), text: text.into(), time: t.into() };
         self.lines.insert(
             "c1".into(),
             vec![
@@ -386,22 +392,21 @@ impl App {
         }
     }
 
+    /// Signed in to an account that's in the registry.
     fn signed_in(&self) -> bool {
-        proto::is_steam_id(&self.prefs.steam_id) && !self.prefs.name.is_empty()
+        proto::is_user_id(&self.prefs.user_id) && self.names.contains_key(&self.prefs.user_id)
+    }
+
+    fn registry_ready(&self) -> bool {
+        self.records_loaded >= 2
     }
 
     fn ids(&self) -> &Ids {
         &self.prefs.ids
     }
 
-    /// Steam first, then the token, then connect.
+    /// Token first, then connect; signing in needs the registry.
     fn next_step(&mut self) -> Task<Msg> {
-        if !self.signed_in() {
-            if self.qr.is_none() {
-                return self.update(Msg::QrStart);
-            }
-            return Task::none();
-        }
         if let (Some(t), None) = (self.token.clone(), &self.conn) {
             self.rest = Some(discord::Rest::new(&t));
             self.conn = Some(Conn { token: t, generation: 0 });
@@ -410,16 +415,16 @@ impl App {
         Task::none()
     }
 
-    fn display_name(&self, steam_id: &str, fallback: &str) -> String {
-        self.names.get(steam_id).map(|n| n.0.clone()).unwrap_or_else(|| fallback.to_owned())
+    fn display_name(&self, id: &str, fallback: &str) -> String {
+        self.names.get(id).map(|n| n.0.clone()).unwrap_or_else(|| fallback.to_owned())
     }
 
-    fn role_of(&self, steam_id: &str) -> Role {
-        self.roles.get(steam_id).copied().unwrap_or_default()
+    fn role_of(&self, id: &str) -> Role {
+        self.roles.get(id).copied().unwrap_or_default()
     }
 
     fn my_role(&self) -> Role {
-        self.role_of(&self.prefs.steam_id)
+        self.role_of(&self.prefs.user_id)
     }
 
     fn is_bot(&self, user_id: &str) -> bool {
@@ -429,8 +434,8 @@ impl App {
     fn line_from(&self, m: &discord::Message) -> Line {
         let time = chrono::DateTime::parse_from_rfc3339(&m.timestamp).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
         match proto::parse_chat(&m.content).filter(|_| self.is_bot(&m.author.id)) {
-            Some((name, id, body)) => Line { id: m.id.clone(), steam_id: Some(id.to_owned()), name: name.to_owned(), text: body.to_owned(), time },
-            None => Line { id: m.id.clone(), steam_id: None, name: m.author.display().to_owned(), text: m.content.clone(), time },
+            Some((name, id, body)) => Line { id: m.id.clone(), user: Some(id.to_owned()), name: name.to_owned(), text: body.to_owned(), time },
+            None => Line { id: m.id.clone(), user: None, name: m.author.display().to_owned(), text: m.content.clone(), time },
         }
     }
 
@@ -522,9 +527,19 @@ impl App {
     fn recompute_roles(&mut self) {
         let mut d = self.discord_roles.clone();
         d.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
-        let discord: Vec<(String, Role)> = d.into_iter().map(|(_, id, r)| (id, r)).collect();
+        // Discord commands name a user by username or id.
+        let discord: Vec<(String, Role)> = d.into_iter().filter_map(|(_, who, r)| self.find_user(&who).map(|id| (id, r))).collect();
         let records: Vec<(String, Role, String)> = self.role_records.iter().map(|(id, (r, by, _))| (id.clone(), *r, by.clone())).collect();
         self.roles = proto::resolve_roles(&discord, &records);
+    }
+
+    /// A user id from a username (any case) or an id.
+    fn find_user(&self, who: &str) -> Option<String> {
+        let who = who.trim_start_matches('@');
+        if self.names.contains_key(who) {
+            return Some(who.to_owned());
+        }
+        self.names.iter().find(|(_, (n, _))| n.eq_ignore_ascii_case(who)).map(|(id, _)| id.clone())
     }
 
     fn apply_record(&mut self, m: &discord::Message) {
@@ -540,16 +555,23 @@ impl App {
             return;
         }
         match Record::parse(&m.content) {
-            Some(Record::Register { steam_id, name }) => {
-                self.names.insert(steam_id, (proto::clean_name(&name), m.id.clone()));
-            }
-            Some(Record::Status { steam_id, status, t }) => {
-                if self.statuses.get(&steam_id).is_none_or(|s| t >= s.1) {
-                    self.statuses.insert(steam_id, (status, t, m.id.clone()));
+            Some(Record::Register { id, name, salt, pin }) => {
+                // A name belongs to whoever registered it first.
+                let name = proto::clean_name(&name);
+                let taken = self.names.iter().any(|(other, (n, mid))| other != &id && n.eq_ignore_ascii_case(&name) && newer(&m.id, mid));
+                if !taken {
+                    self.names.insert(id.clone(), (name, m.id.clone()));
+                    self.pins.insert(id, (salt, pin));
+                    self.recompute_roles();
                 }
             }
-            Some(Record::Role { steam_id, role, by }) => {
-                self.role_records.insert(steam_id, (role, by, m.id.clone()));
+            Some(Record::Status { id, status, t }) => {
+                if self.statuses.get(&id).is_none_or(|s| t >= s.1) {
+                    self.statuses.insert(id, (status, t, m.id.clone()));
+                }
+            }
+            Some(Record::Role { id, role, by }) => {
+                self.role_records.insert(id, (role, by, m.id.clone()));
                 self.recompute_roles();
             }
             None => {}
@@ -576,25 +598,26 @@ impl App {
     }
 
     fn register(&self) -> Task<Msg> {
-        let mine = self.names.get(&self.prefs.steam_id);
+        let mine = self.names.get(&self.prefs.user_id);
+        let Some((salt, pin)) = self.pins.get(&self.prefs.user_id).cloned() else { return Task::none() };
         if mine.is_some_and(|m| m.0 == proto::clean_name(&self.prefs.name)) {
             return Task::none();
         }
-        let rec = Record::Register { steam_id: self.prefs.steam_id.clone(), name: self.prefs.name.clone() };
+        let rec = Record::Register { id: self.prefs.user_id.clone(), name: self.prefs.name.clone(), salt, pin };
         self.save_record(self.ids().registry.clone(), mine.map(|m| m.1.clone()), rec)
     }
 
     fn publish_status(&self, status: Status) -> Task<Msg> {
-        if self.records_loaded < 2 {
+        if !self.registry_ready() || !self.signed_in() {
             return Task::none();
         }
-        let existing = self.statuses.get(&self.prefs.steam_id).map(|s| s.2.clone());
-        let rec = Record::Status { steam_id: self.prefs.steam_id.clone(), status, t: now() };
+        let existing = self.statuses.get(&self.prefs.user_id).map(|s| s.2.clone());
+        let rec = Record::Status { id: self.prefs.user_id.clone(), status, t: now() };
         self.save_record(self.ids().status.clone(), existing, rec)
     }
 
-    fn status_of(&self, steam_id: &str) -> Status {
-        match self.statuses.get(steam_id) {
+    fn status_of(&self, id: &str) -> Status {
+        match self.statuses.get(id) {
             Some((s, t, _)) if now() - t <= proto::STALE_SECS => *s,
             _ => Status::Offline,
         }
@@ -608,6 +631,7 @@ impl App {
         self.unread.clear();
         self.readonly.clear();
         self.names.clear();
+        self.pins.clear();
         self.statuses.clear();
         self.role_records.clear();
         self.discord_roles.clear();
@@ -635,76 +659,101 @@ impl App {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::QrStart => {
-                self.qr = Some(Qr::Starting);
-                let s = self.steam.clone();
-                return Task::perform(async move { s.begin_as("YapClient2").await.map_err(|e| e.to_string()) }, Msg::QrBegun);
+            Msg::LoginMode(creating) => {
+                self.login = LoginForm { creating, name: std::mem::take(&mut self.login.name), ..Default::default() };
             }
-            Msg::QrBegun(r) => {
-                self.qr = Some(match r {
-                    Ok(c) => match qr_code::Data::new(&c.challenge_url) {
-                        Ok(d) => Qr::Showing(c, Arc::new(d)),
-                        Err(e) => Qr::Failed(e.to_string()),
+            Msg::LoginName(v) => self.login.name = v.chars().take(32).collect(),
+            Msg::LoginPin(v) => self.login.pin = v.chars().filter(char::is_ascii_digit).take(12).collect(),
+            Msg::LoginPin2(v) => self.login.pin2 = v.chars().filter(char::is_ascii_digit).take(12).collect(),
+            Msg::LoginSubmit => {
+                if self.login.busy || !self.registry_ready() {
+                    return Task::none();
+                }
+                let name = proto::clean_name(&self.login.name);
+                let pin = self.login.pin.clone();
+                self.login.error = None;
+                if self.login.name.trim().is_empty() {
+                    self.login.error = Some("Type a username.".into());
+                    return Task::none();
+                }
+                if !proto::valid_pin(&pin) {
+                    self.login.error = Some("The PIN is 4 to 12 digits.".into());
+                    return Task::none();
+                }
+                let existing = self.find_user(&name);
+                if self.login.creating {
+                    if existing.is_some() {
+                        self.login.error = Some("That username is taken.".into());
+                        return Task::none();
+                    }
+                    if pin != self.login.pin2 {
+                        self.login.error = Some("The two PINs don't match.".into());
+                        return Task::none();
+                    }
+                    self.login.busy = true;
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let salt = proto::new_hex(16);
+                                let hash = proto::hash_pin(&pin, &salt);
+                                (name, salt, hash)
+                            })
+                            .await
+                            .unwrap_or_default()
+                        },
+                        |(n, s, h)| Msg::Created(n, s, h),
+                    );
+                }
+                let Some(id) = existing else {
+                    self.login.error = Some("No account with that username. Create one instead?".into());
+                    return Task::none();
+                };
+                let Some((salt, want)) = self.pins.get(&id).cloned() else { return Task::none() };
+                self.login.busy = true;
+                return Task::perform(
+                    async move {
+                        let ok = tokio::task::spawn_blocking(move || proto::same(&proto::hash_pin(&pin, &salt), &want)).await.unwrap_or(false);
+                        if !ok {
+                            // Slow down guessing a little more.
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                        }
+                        (id, ok)
                     },
-                    Err(e) => Qr::Failed(e),
-                });
+                    |(id, ok)| Msg::LoginChecked(id, ok),
+                );
             }
-            Msg::QrTick => {
-                if let Some(Qr::Showing(c, _)) = &self.qr {
-                    let (s, mut c) = (self.steam.clone(), c.clone());
-                    return Task::perform(
-                        async move {
-                            let r = s.poll(&mut c).await.map_err(|e| e.to_string());
-                            (c, r)
-                        },
-                        |(c, r)| Msg::QrPolled(c, r),
-                    );
+            Msg::LoginChecked(id, ok) => {
+                self.login.busy = false;
+                if !ok {
+                    self.login.error = Some("Wrong PIN.".into());
+                    self.login.pin.clear();
+                    return Task::none();
                 }
+                self.prefs.user_id = id.clone();
+                self.prefs.name = self.display_name(&id, "someone");
+                save_prefs(&self.prefs);
+                self.login = LoginForm::default();
+                return Task::batch([self.publish_status(self.prefs.status), self.open_first_channel().unwrap_or_else(Task::none)]);
             }
-            Msg::QrPolled(c, r) => match r {
-                Ok(PollStatus::Waiting) => {
-                    if let Some(Qr::Showing(old, _)) = &mut self.qr {
-                        *old = c;
-                    }
+            Msg::Created(name, salt, hash) => {
+                self.login.busy = false;
+                if salt.is_empty() {
+                    self.login.error = Some("Couldn't create the account.".into());
+                    return Task::none();
                 }
-                Ok(PollStatus::NewChallenge(url)) => {
-                    if let Ok(d) = qr_code::Data::new(&url) {
-                        self.qr = Some(Qr::Showing(c, Arc::new(d)));
-                    }
+                if self.find_user(&name).is_some() {
+                    self.login.error = Some("That username is taken.".into());
+                    return Task::none();
                 }
-                Ok(PollStatus::Approved { refresh_token, .. }) => {
-                    self.qr = Some(Qr::Finishing);
-                    // Only the Steam ID is read from the token; it is not kept.
-                    let id = steam::steam_id_from_refresh_token(&refresh_token);
-                    drop(refresh_token);
-                    return Task::perform(
-                        async move {
-                            let id = id.ok_or("Steam didn't say which account signed in")?;
-                            // If the name can't be read, sign in anyway; it can be set in Settings.
-                            let name = match steam::persona_name(&id).await {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    tracing::warn!("steam name lookup failed: {e}");
-                                    format!("user{}", &id[id.len() - 4..])
-                                }
-                            };
-                            Ok((id, name))
-                        },
-                        Msg::SignedIn,
-                    );
-                }
-                Err(e) => self.qr = Some(Qr::Failed(e)),
-            },
-            Msg::SignedIn(r) => match r {
-                Ok((id, name)) => {
-                    self.prefs.steam_id = id;
-                    self.prefs.name = proto::clean_name(&name);
-                    save_prefs(&self.prefs);
-                    self.qr = None;
-                    return self.next_step();
-                }
-                Err(e) => self.qr = Some(Qr::Failed(e)),
-            },
+                let id = proto::new_hex(8);
+                // Signed in once the registry message comes back.
+                self.prefs.user_id = id.clone();
+                self.prefs.name = name.clone();
+                save_prefs(&self.prefs);
+                self.login = LoginForm::default();
+                let rec = Record::Register { id, name, salt, pin: hash };
+                return self.save_record(self.ids().registry.clone(), None, rec);
+            }
             Msg::TokenInput(t) => self.token_input = t,
             Msg::TokenSave => {
                 let t = token::clean(&self.token_input);
@@ -731,8 +780,12 @@ impl App {
                             self.apply_record(m);
                         }
                         self.records_loaded += 1;
-                        let reg = if ch == self.ids().registry { self.register() } else { Task::none() };
-                        return Task::batch([reg, self.publish_status(self.prefs.status)]);
+                        if self.registry_ready() && !self.prefs.user_id.is_empty() && !self.names.contains_key(&self.prefs.user_id) {
+                            // The saved account isn't in this registry (any more).
+                            self.prefs.user_id.clear();
+                            save_prefs(&self.prefs);
+                        }
+                        return self.publish_status(self.prefs.status);
                     }
                     Err(e) => {
                         let which = if ch == self.ids().registry { "registry" } else { "status" };
@@ -779,7 +832,10 @@ impl App {
                     return Task::none();
                 }
                 self.sending = true;
-                let content = proto::chat_content(&self.prefs.name, &self.prefs.steam_id, &text);
+                if !self.signed_in() {
+                    return Task::none();
+                }
+                let content = proto::chat_content(&self.prefs.name, &self.prefs.user_id, &text);
                 return Task::perform(async move { rest.send(&ch, &content).await }, Msg::Sent);
             }
             Msg::Sent(r) => {
@@ -813,6 +869,10 @@ impl App {
                 let Some(s) = &self.settings else { return Task::none() };
                 let name = proto::clean_name(&s.name);
                 if name == self.prefs.name {
+                    return Task::none();
+                }
+                if self.find_user(&name).is_some_and(|id| id != self.prefs.user_id) {
+                    self.error = Some("That username is taken.".into());
                     return Task::none();
                 }
                 self.prefs.name = name.clone();
@@ -853,30 +913,21 @@ impl App {
                 }
             }
             Msg::SetRole(target, role) => {
-                if self.my_role() != Role::Admin || target == self.prefs.steam_id {
+                if self.my_role() != Role::Admin || target == self.prefs.user_id {
                     return Task::none();
                 }
                 let existing = self.role_records.get(&target).map(|r| r.2.clone());
-                let rec = Record::Role { steam_id: target, role, by: self.prefs.steam_id.clone() };
+                let rec = Record::Role { id: target, role, by: self.prefs.user_id.clone() };
                 return self.save_record(self.ids().registry.clone(), existing, rec);
             }
             Msg::SignOut => {
-                // Forget the Steam identity and any saved (not baked) token.
                 let off = self.publish_status(Status::Offline);
-                let ids = self.prefs.ids.clone();
-                self.prefs = Prefs { ids, ..Prefs::default() };
+                self.prefs.user_id.clear();
                 save_prefs(&self.prefs);
-                if !self.baked {
-                    token::forget();
-                    self.token = None;
-                }
-                self.conn = None;
-                self.rest = None;
-                self.guilds.clear();
-                self.reset_server_state();
                 self.settings = None;
-                self.qr = None;
-                return Task::batch([off, self.next_step()]);
+                self.channel = None;
+                self.login = LoginForm::default();
+                return off;
             }
             Msg::CloseRequested(id) => {
                 // Mark yourself offline on the status board, then quit.
@@ -967,9 +1018,6 @@ impl App {
 
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![window::close_requests().map(Msg::CloseRequested)];
-        if let Some(Qr::Showing(c, _)) = &self.qr {
-            subs.push(iced::time::every(c.interval).map(|_| Msg::QrTick));
-        }
         if let Some(c) = &self.conn {
             subs.push(
                 Subscription::run_with(c.clone(), |c: &Conn| {
@@ -986,10 +1034,12 @@ impl App {
     // ---- view -------------------------------------------------------
 
     fn view(&self) -> Element<'_, Msg> {
-        let body = if !self.signed_in() {
-            self.steam_view()
-        } else if self.token.is_none() {
+        let body = if self.token.is_none() {
             self.token_view()
+        } else if !self.registry_ready() {
+            self.connecting_view()
+        } else if !self.signed_in() {
+            self.login_view()
         } else {
             self.chat_view()
         };
@@ -1022,25 +1072,40 @@ impl App {
         .into()
     }
 
-    fn steam_view(&self) -> Element<'_, Msg> {
+    fn connecting_view(&self) -> Element<'_, Msg> {
+        let status = match &self.link {
+            Link::Failed(e) => text(e.clone()).color(hot()),
+            Link::Lost(e) => text(format!("Reconnecting ({e})…")).color(muted()),
+            _ => text("Connecting to the server…").color(muted()),
+        };
+        Self::card(column![logo(40.0), text("YapClient2").size(22).font(BOLD), status].spacing(12).align_x(iced::Alignment::Center))
+    }
+
+    fn login_view(&self) -> Element<'_, Msg> {
+        let f = &self.login;
+        let pin_box = |placeholder: &str, value: &str, on: fn(String) -> Msg| text_input(placeholder, value).secure(true).on_input(on).on_submit(Msg::LoginSubmit).padding(8).style(input_style);
         let mut c = column![
             logo(40.0),
-            text("Sign in with Steam").size(22).font(BOLD),
-            text("Open the Steam app on your phone, tap the Steam Guard shield, then \"Scan a QR code\".").color(muted()),
+            text(if f.creating { "Create an account" } else { "Sign in" }).size(22).font(BOLD),
+            text_input("username", &f.name).on_input(Msg::LoginName).on_submit(Msg::LoginSubmit).padding(8).style(input_style),
+            pin_box("PIN (4 to 12 digits)", &f.pin, Msg::LoginPin),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_x(iced::Alignment::Center);
-        c = match &self.qr {
-            Some(Qr::Showing(_, data)) => c.push(container(qr_code(data).cell_size(5)).padding(10).style(|_| container::Style {
-                background: Some(Color::WHITE.into()),
-                border: Border { radius: 0.0.into(), width: 1.0, color: edge() },
-                ..Default::default()
-            })),
-            Some(Qr::Finishing) => c.push(text("Approved, getting your Steam name…").color(SELECT)),
-            Some(Qr::Failed(e)) => c.push(text(format!("Sign-in failed: {e}")).color(hot())).push(button(text("Try again")).style(raised()).padding([4, 14]).on_press(Msg::QrStart)),
-            _ => c.push(text("Getting a code from Steam…").color(muted())),
-        };
-        c = c.push(text("Only your Steam ID and public name are used. No password, and nothing from Steam is kept.").size(12).color(muted()));
+        if f.creating {
+            c = c.push(pin_box("PIN again", &f.pin2, Msg::LoginPin2));
+        }
+        if let Some(e) = &f.error {
+            c = c.push(text(e.as_str()).color(hot()));
+        }
+        let go = button(text(if f.busy { "…" } else if f.creating { "Create account" } else { "Sign in" })).style(choice(true)).padding([4, 16]).on_press_maybe((!f.busy).then_some(Msg::LoginSubmit));
+        let switch = button(text(if f.creating { "I already have an account" } else { "Create an account" }).size(13)).style(button::text).on_press(Msg::LoginMode(!f.creating));
+        c = c.push(go).push(switch);
+        c = c.push(
+            text("No Steam, no email, no password: just a username and a PIN. Use a PIN you don't use anywhere else, and 6 or more digits is safer.")
+                .size(12)
+                .color(muted()),
+        );
         Self::card(c)
     }
 
@@ -1048,7 +1113,7 @@ impl App {
         Self::card(
             column![
                 logo(40.0),
-                text(format!("Hi {}!", self.prefs.name)).size(22).font(BOLD),
+                text("Almost there").size(22).font(BOLD),
                 text("This copy of YapClient2 has no bot token yet. Paste it once and it's kept in this computer's keychain.").color(muted()),
                 text_input("bot token", &self.token_input).style(input_style).secure(true).on_input(Msg::TokenInput).on_submit(Msg::TokenSave).padding(8),
                 button(text("Continue")).style(raised()).padding([4, 14]).on_press(Msg::TokenSave),
@@ -1116,11 +1181,11 @@ impl App {
     /// Right: who's here, IRC style.
     fn users(&self) -> Element<'_, Msg> {
         let mut people: Vec<(String, Status, Role)> = self.names.keys().map(|id| (id.clone(), self.status_of(id), self.role_of(id))).collect();
-        if !people.iter().any(|(id, ..)| id == &self.prefs.steam_id) {
-            people.push((self.prefs.steam_id.clone(), self.prefs.status, self.my_role()));
+        if !people.iter().any(|(id, ..)| id == &self.prefs.user_id) {
+            people.push((self.prefs.user_id.clone(), self.prefs.status, self.my_role()));
         }
         for p in &mut people {
-            if p.0 == self.prefs.steam_id {
+            if p.0 == self.prefs.user_id {
                 p.1 = self.prefs.status;
             }
         }
@@ -1129,7 +1194,7 @@ impl App {
         let online = people.iter().filter(|p| p.1 != Status::Offline).count();
         let mut list = column![].spacing(2);
         for (id, s, r) in &people {
-            let name = if id == &self.prefs.steam_id { self.prefs.name.clone() } else { self.display_name(id, "someone") };
+            let name = if id == &self.prefs.user_id { self.prefs.name.clone() } else { self.display_name(id, "someone") };
             let color = if *s == Status::Offline { muted() } else { role_color(*r, dark()).unwrap_or(ink()) };
             list = list.push(row![dot(*s), text(format!("{}{name}", r.prefix())).size(13).color(color)].spacing(6).align_y(iced::Alignment::Center));
         }
@@ -1178,7 +1243,7 @@ impl App {
                 log = log.push(system_line("No messages yet."));
             }
             for l in lines {
-                let (name, color) = match &l.steam_id {
+                let (name, color) = match &l.user {
                     Some(id) => {
                         let r = self.role_of(id);
                         (format!("{}{}", r.prefix(), self.display_name(id, &l.name)), role_color(r, true).unwrap_or_else(|| nick_color(id)))
@@ -1225,7 +1290,7 @@ impl App {
 
         let profile = column![
             text("Your name").size(16).font(BOLD),
-            text("Taken from your Steam profile when you sign in. You can change it here.").size(12).color(muted()),
+            text("Your username. Others see it next to your messages.").size(12).color(muted()),
             row![
                 text_input("", &s.name).on_input(Msg::EditName).on_submit(Msg::SaveName).padding([4, 6]).size(13).style(input_style),
                 button(text("Save").size(13)).padding([3, 12]).style(raised()).on_press(Msg::SaveName),
@@ -1250,7 +1315,7 @@ impl App {
             text(if admin {
                 "You're an Administrator, so you can change other people's roles."
             } else {
-                "Only Administrators can change roles. The first one is made from Discord itself: post --admin <steamid> in the registry channel."
+                "Only Administrators can change roles. The first one is made from Discord itself: post --admin <username> in the registry channel."
             })
             .size(12)
             .color(muted()),
@@ -1260,7 +1325,7 @@ impl App {
         people.sort_by_key(|(_, n)| n.to_lowercase());
         for (id, name) in people {
             let role = self.role_of(id);
-            let me = id == &self.prefs.steam_id;
+            let me = id == &self.prefs.user_id;
             let picker: Element<'_, Msg> = if admin && !me {
                 let target = id.clone();
                 pick_list(Role::ALL, Some(role), move |r| Msg::SetRole(target.clone(), r)).padding([1, 6]).text_size(12).into()
@@ -1279,7 +1344,7 @@ impl App {
         }
         accounts = accounts.push(space().height(10)).push(
             row![
-                text(format!("Signed in as {} ({})", self.prefs.name, self.prefs.steam_id)).size(12).color(muted()).width(Length::Fill),
+                text(format!("Signed in as {}", self.prefs.name)).size(12).color(muted()).width(Length::Fill),
                 button(text("Sign out").size(13)).padding([3, 12]).style(raised()).on_press(Msg::SignOut),
             ]
             .align_y(iced::Alignment::Center),

@@ -1,18 +1,19 @@
 //! How YapClient2 uses the Discord server.
 //!
 //! - **Chat** (text channels in the visible category): every message goes out
-//!   through the bot as `**name** ` `` `steamid` `` `: text`. Clients show the
+//!   through the bot as `**name** ` `` `userid` `` `: text`. Clients show the
 //!   name from the registry for that Steam ID, so a renamed user's old
 //!   messages update too. In Discord itself it still reads fine.
 //! - **Registry** channel: one bot message per user, edited when their name
-//!   changes: `{"yc2":"register","steam_id":"…","name":"…"}`.
+//!   changes: `{"yc2":"register","id":"…","name":"…","salt":"…","pin":"…"}`.
+//!   `pin` is a salted, slow PBKDF2 hash of the PIN, never the PIN itself.
 //! - **Status** channel: one bot message per user, edited every few minutes:
-//!   `{"yc2":"status","steam_id":"…","status":"online","t":1766540000}`.
+//!   `{"yc2":"status","id":"…","status":"online","t":1766540000}`.
 //!   A status older than [`STALE_SECS`] counts as offline.
-//! - **Roles**, also in the registry: `{"yc2":"role","steam_id":"…","role":"moderator","by":"…"}`.
+//! - **Roles**, also in the registry: `{"yc2":"role","id":"…","role":"moderator","by":"…"}`.
 //!   One bot message per person, edited when it changes. It only counts when
 //!   `by` is an Administrator. The first Administrator is made from Discord
-//!   itself (not through the app) by posting `--admin <steamid>` in the registry.
+//!   itself (not through the app) by posting `--admin <username>` in the registry.
 //! - **Read-only** channels: someone posts `--readonly` in the channel from
 //!   Discord itself. `--readwrite` (or deleting the message) undoes it.
 //!   Moderators and Administrators can still write there.
@@ -108,15 +109,15 @@ impl std::fmt::Display for Role {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "yc2", rename_all = "lowercase")]
 pub enum Record {
-    Register { steam_id: String, name: String },
-    Status { steam_id: String, status: Status, t: i64 },
-    Role { steam_id: String, role: Role, by: String },
+    Register { id: String, name: String, salt: String, pin: String },
+    Status { id: String, status: Status, t: i64 },
+    Role { id: String, role: Role, by: String },
 }
 
 impl Record {
-    pub fn steam_id(&self) -> &str {
+    pub fn id(&self) -> &str {
         match self {
-            Record::Register { steam_id, .. } | Record::Status { steam_id, .. } | Record::Role { steam_id, .. } => steam_id,
+            Record::Register { id, .. } | Record::Status { id, .. } | Record::Role { id, .. } => id,
         }
     }
 
@@ -126,7 +127,7 @@ impl Record {
 
     pub fn parse(content: &str) -> Option<Record> {
         let r: Record = serde_json::from_str(content.trim().trim_matches('`')).ok()?;
-        is_steam_id(r.steam_id()).then_some(r)
+        is_user_id(r.id()).then_some(r)
     }
 }
 
@@ -144,8 +145,9 @@ pub fn parse_discord_command(content: &str) -> Option<DiscordCommand> {
     match (cmd.to_ascii_lowercase().as_str(), rest.as_slice()) {
         ("--readonly", []) => Some(DiscordCommand::ReadOnly(true)),
         ("--readwrite", []) => Some(DiscordCommand::ReadOnly(false)),
-        ("--admin", [id]) if is_steam_id(id) => Some(DiscordCommand::Role((*id).into(), Role::Admin)),
-        ("--role", [id, role]) if is_steam_id(id) => Some(DiscordCommand::Role((*id).into(), Role::from_word(role)?)),
+        // The target is a username or a user id; the app looks it up.
+        ("--admin", [who]) => Some(DiscordCommand::Role((*who).into(), Role::Admin)),
+        ("--role", [who, role]) => Some(DiscordCommand::Role((*who).into(), Role::from_word(role)?)),
         _ => None,
     }
 }
@@ -176,8 +178,35 @@ pub fn resolve_roles(discord: &[(String, Role)], records: &[(String, Role, Strin
     roles
 }
 
-pub fn is_steam_id(s: &str) -> bool {
-    s.len() == 17 && s.starts_with("7656") && s.chars().all(|c| c.is_ascii_digit())
+/// User ids are 16 random lowercase hex digits, made when an account is created.
+pub fn is_user_id(s: &str) -> bool {
+    s.len() == 16 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+pub fn new_hex(bytes: usize) -> String {
+    let mut b = vec![0u8; bytes];
+    getrandom::getrandom(&mut b).expect("no randomness available");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// PINs are 4 to 12 digits.
+pub fn valid_pin(pin: &str) -> bool {
+    (4..=12).contains(&pin.len()) && pin.chars().all(|c| c.is_ascii_digit())
+}
+
+/// How many PBKDF2 rounds a PIN gets. Slow on purpose: the hashes sit in a
+/// Discord channel, so guessing should cost as much as possible.
+pub const PIN_ROUNDS: u32 = 300_000;
+
+pub fn hash_pin(pin: &str, salt: &str) -> String {
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(pin.as_bytes(), format!("yapclient2:{salt}").as_bytes(), PIN_ROUNDS, &mut out);
+    out.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Compares without stopping at the first difference.
+pub fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Removes characters that would break the `**name**` wrapper.
@@ -191,16 +220,16 @@ pub fn clean_name(name: &str) -> String {
     }
 }
 
-pub fn chat_content(name: &str, steam_id: &str, text: &str) -> String {
-    format!("**{}** `{}`: {}", clean_name(name), steam_id, text)
+pub fn chat_content(name: &str, id: &str, text: &str) -> String {
+    format!("**{}** `{}`: {}", clean_name(name), id, text)
 }
 
-/// A chat message written by YapClient2: (name, steam id, text).
+/// A chat message written by YapClient2: (name, user id, text).
 pub fn parse_chat(content: &str) -> Option<(&str, &str, &str)> {
     let rest = content.strip_prefix("**")?;
     let (name, rest) = rest.split_once("** `")?;
     let (id, text) = rest.split_once("`: ")?;
-    is_steam_id(id).then_some((name, id, text))
+    is_user_id(id).then_some((name, id, text))
 }
 
 #[cfg(test)]
@@ -209,23 +238,24 @@ mod tests {
 
     #[test]
     fn chat_round_trip() {
-        let c = chat_content("al*ice", "76561198000000001", "hi **there**");
-        assert_eq!(c, "**alice** `76561198000000001`: hi **there**");
-        assert_eq!(parse_chat(&c), Some(("alice", "76561198000000001", "hi **there**")));
+        let c = chat_content("al*ice", "0123456789abcdef", "hi **there**");
+        assert_eq!(c, "**alice** `0123456789abcdef`: hi **there**");
+        assert_eq!(parse_chat(&c), Some(("alice", "0123456789abcdef", "hi **there**")));
         assert_eq!(parse_chat("**bold** `x`: no"), None);
         assert_eq!(parse_chat("plain"), None);
     }
 
     #[test]
     fn discord_commands_and_roles() {
-        let a = "76561198000000001";
-        let b = "76561198000000002";
-        let c = "76561198000000003";
+        let a = "aaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbb";
+        let c = "cccccccccccccccc";
         assert_eq!(parse_discord_command(" --readonly "), Some(DiscordCommand::ReadOnly(true)));
         assert_eq!(parse_discord_command("--readonly please"), None);
         assert_eq!(parse_discord_command(&format!("--admin {a}")), Some(DiscordCommand::Role(a.into(), Role::Admin)));
         assert_eq!(parse_discord_command(&format!("--role {b} mod")), Some(DiscordCommand::Role(b.into(), Role::Moderator)));
-        assert_eq!(parse_discord_command("--admin 123"), None);
+        assert_eq!(parse_discord_command("--admin"), None);
+        assert_eq!(parse_discord_command("--role bob king"), None);
         // a is admin from Discord; a makes b admin; b makes c a moderator.
         // c (not admin) tries to make itself admin through a record from b... no: from c.
         let recs = vec![(c.to_string(), Role::Moderator, b.to_string()), (b.to_string(), Role::Admin, a.to_string()), (a.to_string(), Role::Member, c.to_string())];
@@ -238,13 +268,26 @@ mod tests {
     }
 
     #[test]
+    fn pins() {
+        assert!(valid_pin("1234") && valid_pin("123456789012"));
+        assert!(!valid_pin("123") && !valid_pin("12a4") && !valid_pin("1234567890123"));
+        let salt = new_hex(16);
+        assert_eq!(salt.len(), 32);
+        let h = hash_pin("4321", &salt);
+        assert!(same(&h, &hash_pin("4321", &salt)));
+        assert!(!same(&h, &hash_pin("4322", &salt)));
+        assert!(!same(&h, &hash_pin("4321", &new_hex(16))));
+        assert!(is_user_id(&new_hex(8)));
+    }
+
+    #[test]
     fn records_round_trip() {
-        let r = Record::Status { steam_id: "76561198000000001".into(), status: Status::Dnd, t: 5 };
+        let r = Record::Status { id: "0123456789abcdef".into(), status: Status::Dnd, t: 5 };
         let c = r.to_content();
-        assert_eq!(c, r#"{"yc2":"status","steam_id":"76561198000000001","status":"dnd","t":5}"#);
+        assert_eq!(c, r#"{"yc2":"status","id":"0123456789abcdef","status":"dnd","t":5}"#);
         assert_eq!(Record::parse(&c), Some(r));
-        let reg = Record::Register { steam_id: "76561198000000001".into(), name: "alice".into() };
+        let reg = Record::Register { id: "0123456789abcdef".into(), name: "alice".into(), salt: "s".into(), pin: "h".into() };
         assert_eq!(Record::parse(&format!("`{}`", reg.to_content())), Some(reg));
-        assert_eq!(Record::parse(r#"{"yc2":"register","steam_id":"123","name":"x"}"#), None);
+        assert_eq!(Record::parse(r#"{"yc2":"register","id":"123","name":"x","salt":"s","pin":"h"}"#), None);
     }
 }
