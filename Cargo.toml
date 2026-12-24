@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/auth", "crates/storage", "crates/core", "crates/app", "crates/cli"]
+members = ["crates/api", "crates/auth", "crates/storage", "crates/core", "crates/app", "crates/cli", "crates/yapclient2"]
 
 [workspace.package]
 version = "0.6.1"
@@ -30,3 +30,7 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# YapClient2 is built for size.
+[profile.release.package.yapclient2]
+opt-level = "s"

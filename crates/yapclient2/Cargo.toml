@@ -1,0 +1,28 @@
+[package]
+name = "yapclient2"
+description = "YapClient2: a small chat app that uses a Discord server as its backend, through a bot (proof of concept)"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "YapClient2"
+path = "src/main.rs"
+
+[dependencies]
+kordus-auth.workspace = true
+# Software rendering only (no wgpu) keeps the exe small.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "tokio", "qr_code"] }
+tokio.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+directories = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[build-dependencies]
+embed-resource = "3"
