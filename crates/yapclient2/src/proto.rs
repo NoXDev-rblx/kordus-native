@@ -9,10 +9,19 @@
 //! - **Status** channel: one bot message per user, edited every few minutes:
 //!   `{"yc2":"status","steam_id":"…","status":"online","t":1766540000}`.
 //!   A status older than [`STALE_SECS`] counts as offline.
+//! - **Roles**, also in the registry: `{"yc2":"role","steam_id":"…","role":"moderator","by":"…"}`.
+//!   One bot message per person, edited when it changes. It only counts when
+//!   `by` is an Administrator. The first Administrator is made from Discord
+//!   itself (not through the app) by posting `--admin <steamid>` in the registry.
+//! - **Read-only** channels: someone posts `--readonly` in the channel from
+//!   Discord itself. `--readwrite` (or deleting the message) undoes it.
+//!   Moderators and Administrators can still write there.
+//! - **Servers**: a server is a Discord category. Its text channels are the
+//!   server's channels. The IDs can be changed in Settings.
 
 use serde::{Deserialize, Serialize};
 
-/// Channel layout of the server.
+/// Default channel layout (changeable in Settings).
 pub const STATUS_CHANNEL: &str = "1585456935162093729";
 pub const REGISTRY_CHANNEL: &str = "1585456956263366696";
 /// Category whose text channels people can chat in.
@@ -47,17 +56,67 @@ impl std::fmt::Display for Status {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    #[default]
+    Member,
+    Supporter,
+    Moderator,
+    Admin,
+}
+
+impl Role {
+    pub const ALL: [Role; 4] = [Role::Member, Role::Supporter, Role::Moderator, Role::Admin];
+
+    pub fn from_word(w: &str) -> Option<Role> {
+        Some(match w.to_ascii_lowercase().as_str() {
+            "member" | "none" => Role::Member,
+            "supporter" => Role::Supporter,
+            "moderator" | "mod" => Role::Moderator,
+            "admin" | "administrator" => Role::Admin,
+            _ => return None,
+        })
+    }
+
+    /// IRC-style prefix for the user list.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Role::Member => "",
+            Role::Supporter => "+",
+            Role::Moderator => "@",
+            Role::Admin => "&",
+        }
+    }
+
+    pub fn can_write_readonly(self) -> bool {
+        self >= Role::Moderator
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Role::Member => "Member",
+            Role::Supporter => "Supporter",
+            Role::Moderator => "Moderator",
+            Role::Admin => "Administrator",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "yc2", rename_all = "lowercase")]
 pub enum Record {
     Register { steam_id: String, name: String },
     Status { steam_id: String, status: Status, t: i64 },
+    Role { steam_id: String, role: Role, by: String },
 }
 
 impl Record {
     pub fn steam_id(&self) -> &str {
         match self {
-            Record::Register { steam_id, .. } | Record::Status { steam_id, .. } => steam_id,
+            Record::Register { steam_id, .. } | Record::Status { steam_id, .. } | Record::Role { steam_id, .. } => steam_id,
         }
     }
 
@@ -69,6 +128,52 @@ impl Record {
         let r: Record = serde_json::from_str(content.trim().trim_matches('`')).ok()?;
         is_steam_id(r.steam_id()).then_some(r)
     }
+}
+
+/// Commands typed in Discord itself (not through the app).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiscordCommand {
+    ReadOnly(bool),
+    Role(String, Role),
+}
+
+pub fn parse_discord_command(content: &str) -> Option<DiscordCommand> {
+    let mut w = content.split_whitespace();
+    let cmd = w.next()?;
+    let rest: Vec<&str> = w.collect();
+    match (cmd.to_ascii_lowercase().as_str(), rest.as_slice()) {
+        ("--readonly", []) => Some(DiscordCommand::ReadOnly(true)),
+        ("--readwrite", []) => Some(DiscordCommand::ReadOnly(false)),
+        ("--admin", [id]) if is_steam_id(id) => Some(DiscordCommand::Role((*id).into(), Role::Admin)),
+        ("--role", [id, role]) if is_steam_id(id) => Some(DiscordCommand::Role((*id).into(), Role::from_word(role)?)),
+        _ => None,
+    }
+}
+
+/// Works out everyone's role. `discord` are roles set from Discord itself,
+/// oldest first; `records` are the app's role records. A record counts only
+/// when the person who set it is an Administrator.
+pub fn resolve_roles(discord: &[(String, Role)], records: &[(String, Role, String)]) -> std::collections::HashMap<String, Role> {
+    let mut roles = std::collections::HashMap::new();
+    for (id, r) in discord {
+        roles.insert(id.clone(), *r);
+    }
+    let base = roles.clone();
+    // Grants can chain (an admin made by another admin), so repeat until settled.
+    for _ in 0..8 {
+        let mut next = base.clone();
+        for (id, r, by) in records {
+            if roles.get(by) == Some(&Role::Admin) && id != by {
+                next.insert(id.clone(), *r);
+            }
+        }
+        if next == roles {
+            break;
+        }
+        roles = next;
+    }
+    roles.retain(|_, r| *r != Role::Member);
+    roles
 }
 
 pub fn is_steam_id(s: &str) -> bool {
@@ -109,6 +214,27 @@ mod tests {
         assert_eq!(parse_chat(&c), Some(("alice", "76561198000000001", "hi **there**")));
         assert_eq!(parse_chat("**bold** `x`: no"), None);
         assert_eq!(parse_chat("plain"), None);
+    }
+
+    #[test]
+    fn discord_commands_and_roles() {
+        let a = "76561198000000001";
+        let b = "76561198000000002";
+        let c = "76561198000000003";
+        assert_eq!(parse_discord_command(" --readonly "), Some(DiscordCommand::ReadOnly(true)));
+        assert_eq!(parse_discord_command("--readonly please"), None);
+        assert_eq!(parse_discord_command(&format!("--admin {a}")), Some(DiscordCommand::Role(a.into(), Role::Admin)));
+        assert_eq!(parse_discord_command(&format!("--role {b} mod")), Some(DiscordCommand::Role(b.into(), Role::Moderator)));
+        assert_eq!(parse_discord_command("--admin 123"), None);
+        // a is admin from Discord; a makes b admin; b makes c a moderator.
+        // c (not admin) tries to make itself admin through a record from b... no: from c.
+        let recs = vec![(c.to_string(), Role::Moderator, b.to_string()), (b.to_string(), Role::Admin, a.to_string()), (a.to_string(), Role::Member, c.to_string())];
+        let r = resolve_roles(&[(a.into(), Role::Admin)], &recs);
+        assert_eq!(r.get(a), Some(&Role::Admin));
+        assert_eq!(r.get(b), Some(&Role::Admin));
+        assert_eq!(r.get(c), Some(&Role::Moderator));
+        // Nobody is admin: records do nothing.
+        assert!(resolve_roles(&[], &recs).is_empty());
     }
 
     #[test]
