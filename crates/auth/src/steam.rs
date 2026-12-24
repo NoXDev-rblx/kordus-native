@@ -413,15 +413,46 @@ fn base64_url_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A Steam profile's public display name, from its community XML page.
-pub async fn persona_name(steam_id: &str) -> Result<String, LoginError> {
-    let url = format!("{COMMUNITY}/profiles/{steam_id}/?xml=1");
-    let body = reqwest::Client::builder().user_agent(USER_AGENT).timeout(Duration::from_secs(15)).build()?.get(url).send().await?.text().await?;
-    let start = body.find("<steamID>").ok_or_else(|| LoginError::Steam("profile has no name".into()))? + "<steamID>".len();
-    let end = body[start..].find("</steamID>").map(|e| start + e).ok_or_else(|| LoginError::Steam("profile has no name".into()))?;
+fn unescape(s: &str) -> String {
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+}
+
+/// Text between `open` and `close` in `body`, trimmed, CDATA removed.
+fn between<'a>(body: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = body.find(open)? + open.len();
+    let end = start + body[start..].find(close)?;
     let raw = body[start..end].trim();
-    let name = raw.strip_prefix("<![CDATA[").and_then(|r| r.strip_suffix("]]>")).unwrap_or(raw);
-    Ok(name.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'"))
+    let raw = raw.strip_prefix("<![CDATA[").and_then(|r| r.strip_suffix("]]>")).unwrap_or(raw).trim();
+    (!raw.is_empty()).then_some(raw)
+}
+
+/// A Steam profile's public display name. Tries the community XML page,
+/// then the profile page itself.
+pub async fn persona_name(steam_id: &str) -> Result<String, LoginError> {
+    let http = reqwest::Client::builder().user_agent(USER_AGENT).timeout(Duration::from_secs(15)).build()?;
+    let mut last = String::from("no answer");
+    for (url, open, close) in [
+        (format!("{COMMUNITY}/profiles/{steam_id}/?xml=1"), "<steamID>", "</steamID>"),
+        (format!("{COMMUNITY}/profiles/{steam_id}/"), "<span class=\"actual_persona_name\">", "</span>"),
+        (format!("{COMMUNITY}/profiles/{steam_id}/"), "<meta property=\"og:title\" content=\"", "\""),
+    ] {
+        match http.get(&url).send().await {
+            Ok(r) => {
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                if let Some(n) = between(&body, open, close) {
+                    let n = unescape(n);
+                    let n = n.strip_prefix("Steam Community :: ").unwrap_or(&n).trim().to_owned();
+                    if !n.is_empty() && n != "Error" {
+                        return Ok(n);
+                    }
+                }
+                last = format!("HTTP {status}");
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(LoginError::Steam(format!("couldn't read the profile name ({last})")))
 }
 
 #[cfg(test)]
@@ -435,5 +466,13 @@ mod id_tests {
         let t = Secret::new(format!("eyJhbGciOiJFZERTQSJ9.{payload}.sig"));
         assert_eq!(steam_id_from_refresh_token(&t).as_deref(), Some("76561198000000001"));
         assert_eq!(steam_id_from_refresh_token(&Secret::new("nope".into())), None);
+    }
+
+    #[test]
+    fn finds_names_in_pages() {
+        assert_eq!(between("<steamID><![CDATA[ al & bo ]]></steamID>", "<steamID>", "</steamID>"), Some("al & bo"));
+        assert_eq!(between("<steamID></steamID>", "<steamID>", "</steamID>"), None);
+        let html = r#"<span class="actual_persona_name">Bet&amp;on</span>"#;
+        assert_eq!(unescape(between(html, "<span class=\"actual_persona_name\">", "</span>").unwrap()), "Bet&on");
     }
 }

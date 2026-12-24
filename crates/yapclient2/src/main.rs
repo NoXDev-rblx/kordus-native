@@ -218,6 +218,7 @@ enum Qr {
 #[derive(Debug, Clone, Default)]
 struct SettingsDraft {
     server: String,
+    name: String,
 }
 
 struct App {
@@ -276,6 +277,8 @@ enum Msg {
     OpenSettings,
     CloseSettings,
     EditServer(String),
+    EditName(String),
+    SaveName,
     DefaultServer,
     SetDark(bool),
     SaveSettings,
@@ -677,7 +680,14 @@ impl App {
                     return Task::perform(
                         async move {
                             let id = id.ok_or("Steam didn't say which account signed in")?;
-                            let name = steam::persona_name(&id).await.map_err(|e| e.to_string())?;
+                            // If the name can't be read, sign in anyway; it can be set in Settings.
+                            let name = match steam::persona_name(&id).await {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    tracing::warn!("steam name lookup failed: {e}");
+                                    format!("user{}", &id[id.len() - 4..])
+                                }
+                            };
                             Ok((id, name))
                         },
                         Msg::SignedIn,
@@ -786,13 +796,31 @@ impl App {
             }
             Msg::Heartbeat => return self.publish_status(self.prefs.status),
             Msg::OpenSettings => {
-                self.settings = Some(SettingsDraft { server: self.ids().category.clone() });
+                self.settings = Some(SettingsDraft { server: self.ids().category.clone(), name: self.prefs.name.clone() });
             }
             Msg::CloseSettings => self.settings = None,
             Msg::EditServer(v) => {
                 if let Some(s) = &mut self.settings {
                     s.server = v.trim().to_owned();
                 }
+            }
+            Msg::EditName(v) => {
+                if let Some(s) = &mut self.settings {
+                    s.name = v.chars().take(32).collect();
+                }
+            }
+            Msg::SaveName => {
+                let Some(s) = &self.settings else { return Task::none() };
+                let name = proto::clean_name(&s.name);
+                if name == self.prefs.name {
+                    return Task::none();
+                }
+                self.prefs.name = name.clone();
+                save_prefs(&self.prefs);
+                if let Some(s) = &mut self.settings {
+                    s.name = name;
+                }
+                return self.register();
             }
             Msg::DefaultServer => {
                 if let Some(s) = &mut self.settings {
@@ -1195,6 +1223,17 @@ impl App {
         ]
         .spacing(8);
 
+        let profile = column![
+            text("Your name").size(16).font(BOLD),
+            text("Taken from your Steam profile when you sign in. You can change it here.").size(12).color(muted()),
+            row![
+                text_input("", &s.name).on_input(Msg::EditName).on_submit(Msg::SaveName).padding([4, 6]).size(13).style(input_style),
+                button(text("Save").size(13)).padding([3, 12]).style(raised()).on_press(Msg::SaveName),
+            ]
+            .spacing(6),
+        ]
+        .spacing(8);
+
         let appearance = column![
             text("Appearance").size(16).font(BOLD),
             row![
@@ -1246,7 +1285,7 @@ impl App {
             .align_y(iced::Alignment::Center),
         );
 
-        container(scrollable(container(column![server, rule::horizontal(1), appearance, rule::horizontal(1), accounts, button(text("Close").size(13)).padding([3, 12]).style(raised()).on_press(Msg::CloseSettings)].spacing(16)).padding(16).max_width(640)).height(Length::Fill))
+        container(scrollable(container(column![profile, rule::horizontal(1), server, rule::horizontal(1), appearance, rule::horizontal(1), accounts, button(text("Close").size(13)).padding([3, 12]).style(raised()).on_press(Msg::CloseSettings)].spacing(16)).padding(16).max_width(640)).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style { background: Some(field().into()), border: Border { width: 1.0, color: edge(), radius: 0.0.into() }, ..Default::default() })
