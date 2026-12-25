@@ -61,3 +61,17 @@ pays your bet. 60 seconds per move, or you forfeit. `kb!duel` still works.
 The bot only answers `kb!` commands and the answers to a running round, one
 command per person every 2 seconds, and never posts more often than every
 1.5 seconds. It does no moderation.
+
+
+## Crime (v3)
+- `kb!grow herb` (60 coins, 20m, 4 units) · `kb!grow shrooms` (120, 40m, 3) · `kb!cook lsd` (300, 30m, 5). Up to 3 batches at once.
+- `kb!tend` at least every 15 minutes. Neglected batches get rolled for a police raid every minute (25%): batches seized, 10m jail.
+- `kb!harvest`, `kb!plants`, `kb!sell herb 3` (street price ±30%, bust chance 12% + 1.5% per unit, 8m jail).
+- `kb!deal @name herb 3 200`, answered with `kb!buy` / `kb!nodeal` (90s). 6% chance both get 5m jail.
+- `kb!use herb|shrooms|lsd`: +5/10/15% luck for 10/10/15m. Using again while high: 35% bad trip, passed out 5m.
+- Luck raises theft odds, lowers bust and raid odds, and gives losing casino spins a second chance.
+- `kb!steal @name`: once a minute. Odds shrink the richer the target is (about 50% vs 100 coins, 15% vs 5000). Takes 10-30% (max 2000). Fail: 6m jail.
+- Jail blocks everything except help, bal, top, jail and bail. `kb!bail` costs 40 coins per minute left.
+
+## Casino additions
+`kb!blackjack [bet]` (kb!hit / kb!stand / kb!double, 3:2 blackjack, auto-stand after 2m) · `kb!roulette <red|black|odd|even|low|high|green|0-36> [bet]` · `kb!crash <multiplier> [bet]` · `kb!wheel [bet]`

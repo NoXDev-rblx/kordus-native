@@ -6,6 +6,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+#[path = "crime.rs"]
+mod crime;
+use crime::{Blackjack, Offer, Plant};
+
 pub const PREFIX: &str = "kb!";
 pub const START_COINS: i64 = 100;
 const DAILY: i64 = 150;
@@ -49,6 +53,10 @@ impl Rng {
             self.next() % n
         }
     }
+    /// True with probability `p` (0 to 1).
+    pub fn chance(&mut self, p: f64) -> bool {
+        (self.below(1_000_000) as f64) < p.clamp(0.0, 1.0) * 1_000_000.0
+    }
     pub fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
         &v[self.below(v.len() as u64) as usize]
     }
@@ -74,6 +82,22 @@ pub struct Player {
     pub fish_caught: u32,
     #[serde(default)]
     pub best_fish: Option<String>,
+    #[serde(default)]
+    pub plants: Vec<Plant>,
+    #[serde(default)]
+    pub stash: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    pub jail_until: f64,
+    #[serde(default)]
+    pub busts: u32,
+    #[serde(default)]
+    pub last_steal: f64,
+    #[serde(default)]
+    pub high_until: f64,
+    #[serde(default)]
+    pub luck: f64,
+    #[serde(default)]
+    pub knocked_until: f64,
 }
 
 /// What is kept between runs.
@@ -126,6 +150,12 @@ pub struct Games {
     duels: HashMap<Room, Duel>,
     /// Keyed lines and deletes for the bot to carry out after `Out`.
     pub effects: Vec<Effect>,
+    blackjack: HashMap<Uid, Blackjack>,
+    /// Deals waiting for the buyer, by buyer.
+    offers: HashMap<Uid, Offer>,
+    /// Where each player last spoke, for raid news.
+    last_room: HashMap<Uid, Room>,
+    next_raid_check: f64,
 }
 
 /// Lines to post: (room, text).
@@ -133,7 +163,18 @@ pub type Out = Vec<(Room, String)>;
 
 impl Games {
     pub fn new(saved: Saved, seed: u64) -> Self {
-        Games { saved, dirty: false, rng: Rng::new(seed), rounds: HashMap::new(), duels: HashMap::new(), effects: Vec::new() }
+        Games {
+            saved,
+            dirty: false,
+            rng: Rng::new(seed),
+            rounds: HashMap::new(),
+            duels: HashMap::new(),
+            effects: Vec::new(),
+            blackjack: HashMap::new(),
+            offers: HashMap::new(),
+            last_room: HashMap::new(),
+            next_raid_check: 0.0,
+        }
     }
 
     fn player(&mut self, id: Uid, name: &str) -> &mut Player {
@@ -166,6 +207,10 @@ impl Games {
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let args: Vec<&str> = parts.collect();
         let say = |s: String| vec![(c.room, s)];
+        self.last_room.insert(c.user, c.room);
+        if let Some(why) = self.locked_up(c, &cmd) {
+            return say(why);
+        }
         match cmd.as_str() {
             "" | "help" | "commands" => say(help(args.first().copied())),
             "money" | "economy" => say(help(Some("money"))),
@@ -201,6 +246,27 @@ impl Games {
             "decline" | "flee" => say(self.decline(c)),
             "shoot" => say(self.shoot(c, args.first().copied())),
             "give" | "pay" => say(self.give(c, &args, mentions)),
+            "crime" | "underworld" => say(help(Some("crime"))),
+            "grow" | "plant" => say(self.grow(c, args.first().copied(), false)),
+            "cook" => say(self.grow(c, args.first().copied(), true)),
+            "plants" | "stash" | "garden" => say(self.plants(c)),
+            "tend" | "water" => say(self.tend(c)),
+            "harvest" => say(self.harvest(c)),
+            "sell" => say(self.sell(c, &args)),
+            "deal" | "offer" => say(self.deal(c, &args, mentions)),
+            "buy" => say(self.buy(c)),
+            "nodeal" => say(self.nodeal(c)),
+            "use" | "take" | "smoke" => say(self.use_item(c, args.first().copied())),
+            "steal" | "rob" => say(self.steal(c, &args, mentions)),
+            "jail" => say(self.jail_info(c)),
+            "bail" => say(self.bail(c)),
+            "blackjack" | "bj" | "21" => say(self.blackjack_start(c, args.first().copied())),
+            "hit" => say(self.blackjack_move(c, "hit")),
+            "stand" | "stay" => say(self.blackjack_move(c, "stand")),
+            "double" => say(self.blackjack_move(c, "double")),
+            "roulette" | "rl" => say(self.roulette(c, &args)),
+            "crash" | "rocket" => say(self.crash(c, &args)),
+            "wheel" | "spin" => say(self.wheel(c, args.first().copied())),
             "about" => say("🎩 John Kordus: mini-games for Kordus, runs on Kordus Native's kordus-cli. kb!help for commands.".into()),
             _ => say(format!("Unknown command kb!{cmd}. Try kb!help.")),
         }
@@ -245,6 +311,7 @@ impl Games {
             let line = self.fire(room, 1, at_self, now);
             out.push((room, format!("🎩 The dealer aims at {}. {line}", if at_self { "himself" } else { "you" })));
         }
+        self.crime_tick(now, &mut out);
         let ended: Vec<Room> = self.duels.iter().filter(|(_, d)| now > d.deadline).map(|(k, _)| *k).collect();
         for room in ended {
             let d = self.duels.remove(&room).unwrap();
@@ -345,8 +412,24 @@ impl Games {
             }
             0
         };
-        let r = [spin(), spin(), spin()];
-        let line = r.iter().map(|i| REELS[*i].0).collect::<Vec<_>>().join(" ");
+        let mut r = [spin(), spin(), spin()];
+        let losing = |r: &[usize; 3]| r[0] != r[1] && r[1] != r[2] && r[0] != r[2] && !r.contains(&0);
+        let mut lucky = "";
+        if losing(&r) && self.second_chance(c) {
+            let mut spin = || {
+                let mut x = self.rng.below(total);
+                for (i, (_, w)) in REELS.iter().enumerate() {
+                    if x < *w {
+                        return i;
+                    }
+                    x -= w;
+                }
+                0
+            };
+            r = [spin(), spin(), spin()];
+            lucky = " 🍀";
+        }
+        let line = format!("{}{lucky}", r.iter().map(|i| REELS[*i].0).collect::<Vec<_>>().join(" "));
         let mult = if r[0] == r[1] && r[1] == r[2] {
             [5, 8, 12, 20, 40, 100][r[0]]
         } else if r[0] == r[1] || r[1] == r[2] || r[0] == r[2] {
@@ -367,16 +450,19 @@ impl Games {
     }
 
     fn coin(&mut self, c: &Ctx, args: &[&str]) -> String {
-        let side = self.rng.below(2) == 0;
-        let shown = if side { "heads" } else { "tails" };
+        let mut side = self.rng.below(2) == 0;
         let call = args.first().map(|a| a.to_lowercase());
         let Some(call) = call.filter(|a| ["heads", "tails", "h", "t"].contains(&a.as_str())) else {
-            return format!("🪙 {} flips a coin: **{shown}**.", c.name);
+            return format!("🪙 {} flips a coin: **{}**.", c.name, if side { "heads" } else { "tails" });
         };
         let bet = match self.take_bet(c, args.get(1).copied()) {
             Ok(b) => b,
             Err(e) => return e,
         };
+        if !call.starts_with(if side { "h" } else { "t" }) && self.second_chance(c) {
+            side = !side;
+        }
+        let shown = if side { "heads" } else { "tails" };
         if call.starts_with(&shown[..1]) {
             let bal = self.pay(c.user, &c.name, bet * 2);
             format!("🪙 **{shown}**! {} called it and wins {bet}. Balance: {bal}.", c.name)
@@ -903,10 +989,11 @@ fn dur(secs: f64) -> String {
 pub fn help(topic: Option<&str>) -> String {
     match topic.map(|t| t.trim_start_matches(PREFIX).to_lowercase()).as_deref() {
         Some("money") | Some("coins") | Some("daily") => "💰 MONEY · kb!daily: 150 coins every 20h · kb!bal [@name]: balance · kb!top: richest players · kb!give @name 50: gift coins · kb!fish: free catch every 45s".into(),
-        Some("casino") | Some("slots") => "🎰 CASINO · kb!slots [bet]: three reels, up to x100 · kb!coin heads [bet]: double or nothing · bets can be a number, half or all (max 5000)".into(),
+        Some("casino") | Some("slots") => "🎰 CASINO · kb!slots [bet] · kb!coin heads [bet] · kb!blackjack [bet] (kb!hit / kb!stand / kb!double) · kb!roulette red [bet] (or black, odd, even, low, high, green, 0-36) · kb!crash 2.5 [bet] · kb!wheel [bet] · bets: a number, half or all (max 5000)".into(),
+        Some("crime") | Some("grow") | Some("steal") | Some("jail") => crime::crime_help(),
         Some("games") => "🧠 GAMES · kb!trivia · kb!scramble · kb!guess (1-100) · kb!hangman · kb!memory [4-16]: remember the binary code · type answers straight into chat · kb!hint · kb!stop · just for fun: kb!roll 2d6 · kb!8ball question · kb!rps rock".into(),
         Some("versus") | Some("buckshot") | Some("duel") | Some("shoot") => "🔫 BUCKSHOT · kb!buckshot [bet]: play the dealer · kb!buckshot @name [bet]: challenge someone (kb!accept / kb!decline) · live and blank shells, counts announced · kb!shoot them: live = -1 ❤️ · kb!shoot me: blank = go again · 3 ❤️ each, 60s per move".into(),
-        _ => "🎩 JOHN KORDUS · kb!money · kb!casino · kb!games · kb!versus · prefix kb! · plays in robots only".into(),
+        _ => "🎩 JOHN KORDUS · kb!money · kb!casino · kb!crime · kb!games · kb!versus · prefix kb! · plays in robots only".into(),
     }
 }
 
@@ -1142,6 +1229,135 @@ mod tests {
         assert_eq!(g.saved.players[&1].coins, START_COINS - 30);
         assert_eq!(g.saved.players[&2].coins, START_COINS + 30);
         assert!(g.on_message(&ctx(1, "a", 0.0), "kb!give %mention% 9999", &bob)[0].1.contains("only have"));
+    }
+
+    #[test]
+    fn grow_tend_harvest_sell() {
+        let mut g = g();
+        g.saved.players.insert(1, Player { name: "al".into(), coins: 1000, ..Default::default() });
+        let c = |t| ctx(1, "al", t);
+        assert!(g.on_message(&c(0.0), "kb!grow herb", &[])[0].1.contains("plants a batch"));
+        assert!(g.on_message(&c(1.0), "kb!harvest", &[])[0].1.contains("Nothing is ready"));
+        assert!(g.on_message(&c(600.0), "kb!tend", &[])[0].1.contains("checks on 1"));
+        let t = 21.0 * 60.0;
+        assert!(g.on_message(&c(t), "kb!harvest", &[])[0].1.contains("4 🌿 herb"));
+        assert_eq!(g.saved.players[&1].stash["herb"], 4);
+        let r = g.on_message(&c(t + 1.0), "kb!sell herb 2", &[])[0].1.clone();
+        assert!(r.contains("sells 2") || r.contains("BUSTED"), "{r}");
+        assert_eq!(g.saved.players[&1].stash["herb"], 2);
+        assert!(g.on_message(&c(t + 2.0), "kb!sell herb 9", &[])[0].1.contains("only have 2"));
+    }
+
+    #[test]
+    fn neglect_gets_raided_and_jail_blocks() {
+        let mut g = g();
+        g.saved.players.insert(1, Player { name: "al".into(), coins: 1000, ..Default::default() });
+        g.on_message(&ctx(1, "al", 0.0), "kb!grow herb", &[]);
+        // Many raid checks long after the plants were tended: one will hit.
+        let mut raided = false;
+        for i in 0..200 {
+            let out = g.tick(crime::NEGLECT + 60.0 * (i as f64 + 1.0));
+            if out.iter().any(|(_, l)| l.contains("RAID")) {
+                raided = true;
+                break;
+            }
+        }
+        assert!(raided);
+        let p = &g.saved.players[&1];
+        assert!(p.plants.is_empty() && p.busts == 1);
+        let now = p.jail_until - 60.0;
+        assert!(g.on_message(&ctx(1, "al", now), "kb!slots 10", &[])[0].1.contains("in jail"));
+        assert!(g.on_message(&ctx(1, "al", now), "kb!bail", &[])[0].1.contains("walks free"));
+        assert!(!g.on_message(&ctx(1, "al", now), "kb!slots 10", &[])[0].1.contains("jail"));
+    }
+
+    #[test]
+    fn steal_cooldown_and_outcomes() {
+        let mut g = g();
+        g.saved.players.insert(1, Player { name: "al".into(), coins: 100, ..Default::default() });
+        g.saved.players.insert(2, Player { name: "bo".into(), coins: 500, ..Default::default() });
+        let r = g.on_message(&ctx(1, "al", 0.0), "kb!steal bo", &[])[0].1.clone();
+        assert!(r.contains("lifts") || r.contains("caught"), "{r}");
+        let total = g.saved.players[&1].coins + g.saved.players[&2].coins;
+        assert_eq!(total, 600, "coins only move between them");
+        if r.contains("lifts") {
+            assert!(g.on_message(&ctx(1, "al", 10.0), "kb!steal bo", &[])[0].1.contains("Lay low"));
+        } else {
+            assert!(g.on_message(&ctx(1, "al", 10.0), "kb!steal bo", &[])[0].1.contains("jail"));
+        }
+    }
+
+    #[test]
+    fn deal_between_players() {
+        let mut g = g();
+        let mut al = Player { name: "al".into(), coins: 0, ..Default::default() };
+        al.stash.insert("shrooms".into(), 3);
+        g.saved.players.insert(1, al);
+        g.saved.players.insert(2, Player { name: "bo".into(), coins: 500, ..Default::default() });
+        assert!(g.on_message(&ctx(1, "al", 0.0), "kb!deal bo shrooms 2 300", &[])[0].1.contains("offers bo 2"));
+        let r = g.on_message(&ctx(2, "bo", 5.0), "kb!buy", &[])[0].1.clone();
+        if r.contains("Deal done") {
+            assert_eq!(g.saved.players[&1].coins, 300);
+            assert_eq!(g.saved.players[&2].stash["shrooms"], 2);
+        } else {
+            assert!(r.contains("patrol"), "{r}");
+        }
+        assert!(g.on_message(&ctx(2, "bo", 6.0), "kb!buy", &[])[0].1.contains("Nobody"));
+    }
+
+    #[test]
+    fn using_gives_luck_and_can_backfire() {
+        let mut g = g();
+        let mut al = Player { name: "al".into(), coins: 0, ..Default::default() };
+        al.stash.insert("lsd".into(), 20);
+        g.saved.players.insert(1, al);
+        assert!(g.on_message(&ctx(1, "al", 0.0), "kb!use lsd", &[])[0].1.contains("+15% luck"));
+        let mut bad = false;
+        for i in 1..20 {
+            if g.on_message(&ctx(1, "al", i as f64), "kb!use lsd", &[])[0].1.contains("Bad trip") {
+                bad = true;
+                break;
+            }
+        }
+        assert!(bad);
+    }
+
+    #[test]
+    fn blackjack_plays_out() {
+        assert_eq!(crime::hand_value(&[0, 12]), 21);
+        assert_eq!(crime::hand_value(&[0, 0, 8]), 21);
+        assert_eq!(crime::hand_value(&[12, 11, 1]), 22);
+        let mut g = g();
+        for round in 0..30 {
+            g.saved.players.insert(1, Player { name: "al".into(), coins: 100, ..Default::default() });
+            let t = round as f64 * 1000.0;
+            let r = g.on_message(&ctx(1, "al", t), "kb!blackjack 10", &[])[0].1.clone();
+            if !r.contains("Balance") {
+                let r = g.on_message(&ctx(1, "al", t + 1.0), "kb!stand", &[])[0].1.clone();
+                assert!(r.contains("Balance"), "{r}");
+            }
+            let coins = g.saved.players[&1].coins;
+            assert!([90, 100, 110, 115].contains(&coins), "{coins}");
+        }
+        // Idle hands stand on their own.
+        g.on_message(&ctx(1, "al", 50_000.0), "kb!bj 10", &[]);
+        let _ = g.tick(50_000.0 + 200.0);
+        assert!(g.on_message(&ctx(1, "al", 50_300.0), "kb!hit", &[])[0].1.contains("not in a hand"));
+    }
+
+    #[test]
+    fn roulette_crash_wheel() {
+        let mut g = g();
+        g.saved.players.insert(1, Player { name: "al".into(), coins: 10_000, ..Default::default() });
+        for i in 0..50 {
+            let t = i as f64;
+            for cmd in ["kb!roulette red 10", "kb!roulette 17 10", "kb!crash 2 10", "kb!wheel 10"] {
+                let r = g.on_message(&ctx(1, "al", t), cmd, &[])[0].1.clone();
+                assert!(r.contains("Balance"), "{cmd}: {r}");
+            }
+        }
+        assert!(g.on_message(&ctx(1, "al", 99.0), "kb!roulette purple", &[])[0].1.starts_with("Use"));
+        assert!(g.on_message(&ctx(1, "al", 99.0), "kb!crash 0.5", &[])[0].1.starts_with("Use"));
     }
 
     #[test]
